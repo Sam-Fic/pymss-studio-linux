@@ -4,6 +4,8 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import shutil
+import site
 import subprocess
 import sys
 import tempfile
@@ -15,7 +17,6 @@ ROOT = Path(__file__).resolve().parent.parent
 spec = importlib.util.spec_from_file_location("linux_optional_compat", ROOT / "scripts/linux-optional-packages-compat.py")
 compat = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(compat)
-SOURCE = (ROOT / "python/worker_optional_packages.py").read_text(encoding="utf-8")
 
 
 class SymlinkedRuntimeTests(unittest.TestCase):
@@ -25,13 +26,29 @@ class SymlinkedRuntimeTests(unittest.TestCase):
         cls.root = Path(cls.temp.name)
         cls.worker = cls.root / "worker"
         cls.worker.mkdir()
-        (cls.worker / "worker_optional_packages.py").write_text(compat.patch_source(SOURCE), encoding="utf-8")
+        # Copy the whole worker package: upstream modules import siblings such as
+        # worker_runtime_profiles and read runtime-manifest.json from the same
+        # directory, so a single-file fixture no longer imports.
+        for source in sorted((ROOT / "python").iterdir()):
+            if source.is_file():
+                shutil.copyfile(source, cls.worker / source.name)
+        target = cls.worker / "worker_optional_packages.py"
+        target.write_text(compat.patch_source(target.read_text(encoding="utf-8")), encoding="utf-8")
         # Only the protocol transport is irrelevant to these runtime checks.
-        (cls.worker / "worker_protocol.py").write_text("def emit(*a, **k): pass\ndef emit_error(*a, **k): pass\n")
+        (cls.worker / "worker_protocol.py").write_text(
+            "def emit(*a, **k): pass\n"
+            "def emit_error(*a, **k): pass\n"
+            "def emit_progress(*a, **k): pass\n"
+        )
         cls.environ = os.environ.copy()
         for key in ("PYTHONHOME", "PYTHONPATH", "PYMSS_STUDIO_RUNTIME_ENVS_DIR", "PYMSS_STUDIO_ACTIVE_RUNTIME_FILE"):
             cls.environ.pop(key, None)
         cls.environ["PYTHONDONTWRITEBYTECODE"] = "1"
+        # Upstream's runtime profile module imports pip._vendor.packaging. The test
+        # venvs have no pip of their own, so expose the base interpreter's
+        # site-packages instead of running ensurepip for every fixture venv.
+        base_sites = [path for path in site.getsitepackages() if os.path.isdir(path)]
+        cls.environ["PYTHONPATH"] = os.pathsep.join(base_sites)
         cls.pythons = []
         for backend in ("cuda", "cpu"):
             directory = cls.root / "runtime-envs" / backend
@@ -70,7 +87,7 @@ class SymlinkedRuntimeTests(unittest.TestCase):
 
     def test_upstream_changes_require_review(self):
         with self.assertRaises(ValueError):
-            compat.patch_source(compat.patch_source(SOURCE))
+            compat.patch_source(compat.patch_source(ROOT.joinpath("python/worker_optional_packages.py").read_text(encoding="utf-8")))
 
 
 if __name__ == "__main__":
