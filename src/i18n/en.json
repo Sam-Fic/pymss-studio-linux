@@ -8,7 +8,9 @@
     "taskStatus": "Task {status}: {name}",
     "tasksStatus": "{count} tasks: {status}",
     "downloadStatus": "Model {status}: {name}",
-    "downloadsStatus": "{count} models: {status}"
+    "downloadsStatus": "{count} models: {status}",
+    "skipToContent": "Skip to main content",
+    "primaryNavigation": "Main navigation"
   },
   "app": {
     "name": "Pymss Studio",
@@ -749,6 +751,10 @@
     "trackHeightResize": "Resize track “{name}”",
     "trackHeightResizeHint": "Drag to resize the track; double-click to reset",
     "addTrack": "Add track",
+    "followPlayback": "Follow the playhead during playback",
+    "clipFadeInHandle": "Fade in: {seconds} s. Drag or use the arrow keys to adjust",
+    "clipFadeOutHandle": "Fade out: {seconds} s. Drag or use the arrow keys to adjust",
+    "addTrackEmpty": "Empty track",
     "addTrackImport": "Import audio as new tracks",
     "addTrackRecording": "Add recording track",
     "mixerPanel": "Mixer",
@@ -879,6 +885,8 @@
     "recordingDeviceFallback": "Audio input device {index}",
     "recordingInputLevel": "Input level",
     "recordingHint": "Recording starts at the playhead. A selected recording track is overwritten in that range; otherwise a new track is created.",
+    "emptyTrackHint": "Drag assets or clips here",
+    "emptyTrackName": "Track {index}",
     "recordingTrackName": "Recording {index}",
     "recordingAddTrack": "New Recording Track",
     "recordingTrackAdded": "Recording track created: {name}",
@@ -1097,6 +1105,28 @@
       "removeScanBlacklistNamed": "Remove {name} from the blacklist",
       "removeScanBlacklist": "Remove",
       "scanBlacklistRemoved": "Removed from the blacklist. Scan again to retry this item."
+    },
+    "shortcuts": {
+      "title": "Keyboard shortcuts",
+      "or": "or",
+      "keySpace": "Space",
+      "groupPlayback": "Playback and navigation",
+      "groupEditing": "Editing",
+      "groupTracks": "Tracks",
+      "groupView": "Tools and view",
+      "togglePlay": "Play or pause",
+      "toStart": "Go to start",
+      "seekBackward": "Back 1 second",
+      "seekForward": "Forward 1 second",
+      "seekBackwardLong": "Back 5 seconds",
+      "seekForwardLong": "Forward 5 seconds",
+      "previousClipEdge": "Go to previous clip edge",
+      "nextClipEdge": "Go to next clip edge",
+      "toggleMute": "Mute or unmute selected track",
+      "toggleSolo": "Solo or unsolo selected track",
+      "toggleAssets": "Show or hide asset library",
+      "toggleMixer": "Show or hide mixer",
+      "toggleInspector": "Show or hide inspector"
     }
   },
   "settings": {

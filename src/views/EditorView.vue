@@ -11,6 +11,7 @@ import { useTaskStore } from '@/stores/task'
 import { useSettingsStore } from '@/stores/settings'
 import EditorAssetPanel from '@/components/editor/EditorAssetPanel.vue'
 import EditorExportDialog from '@/components/editor/EditorExportDialog.vue'
+import EditorShortcutsDialog from '@/components/editor/EditorShortcutsDialog.vue'
 import EditorInspectorPanel from '@/components/editor/EditorInspectorPanel.vue'
 import EditorMixer from '@/components/editor/EditorMixer.vue'
 import EditorMixerConsole from '@/components/editor/EditorMixerConsole.vue'
@@ -85,6 +86,8 @@ const {
   setTrackHeaderWidth,
   mixerPanelHeight,
   setMixerPanelHeight,
+  followPlayback,
+  setFollowPlayback,
 } = useEditorLayout({
   shellEl,
   assetRailWidth: ASSET_RAIL_WIDTH,
@@ -165,7 +168,7 @@ const {
   message,
   t,
 })
-const playback = useEditorPlayback({ editor, scrollEl: mixerScrollEl, trackHeaderWidth })
+const playback = useEditorPlayback({ editor, scrollEl: mixerScrollEl, trackHeaderWidth, followPlayback })
 const {
   transportVisualState,
   transportPendingAction,
@@ -648,6 +651,7 @@ onBeforeRouteLeave(async () => {
   }
 })
 
+const showShortcutsDialog = ref(false)
 useEditorShortcuts({
   interceptKeydown: event => mixerRef.value?.interceptKeydown(event) ?? false,
   canUseTimeline: () => Boolean(session.value) && !editor.loading && !showExportDialog.value,
@@ -667,6 +671,7 @@ useEditorShortcuts({
   toggleSnapping,
   seekClipEdge,
   togglePanel,
+  showShortcuts: () => { showShortcutsDialog.value = true },
 })
 
 watch(() => editor.session?.id, () => {
@@ -707,6 +712,7 @@ watch(
         :transport-pending-action="transportPendingAction"
         :transport-can-toggle="transportCanToggle"
         :loop="playbackLoop"
+        :follow-playback="followPlayback"
         :master-volume="editor.masterVolume"
         :master-pan="editor.masterPan"
         :saving="editor.saving"
@@ -730,10 +736,12 @@ watch(
         @set-tool="setTimelineTool"
         @toggle-snapping="toggleSnapping"
         @toggle-panel="togglePanel"
+        @show-shortcuts="showShortcutsDialog = true"
         @reset="resetPlayhead"
         @stop="stopPlaybackAndReset"
         @toggle-transport="handleTransportToggleRequest"
         @update:loop="setPlaybackLoop"
+        @update:follow-playback="setFollowPlayback"
         @update:master-volume="setMasterVolume"
         @begin-master-volume="editor.beginInteraction"
         @commit-master-volume="editor.commitInteraction"
@@ -822,6 +830,7 @@ watch(
             @begin-clip-edit="editor.beginInteraction"
             @update-clip-timing="handleClipTiming"
             @commit-clip-edit="editor.commitInteraction"
+            @set-clip-fades="setClipFades"
             @toggle-mute="(id) => toggleTrackFlag(id, 'muted')"
             @toggle-solo="(id) => toggleTrackFlag(id, 'solo')"
             @seek="seekTimeline"
@@ -832,6 +841,7 @@ watch(
             @reset-header-width="setTrackHeaderWidth(TRACK_HEADER_DEFAULT_WIDTH)"
             @rename-track="editor.renameTrack"
             @add-recording-track="handleAddRecordingTrack"
+            @add-empty-track="editor.addEmptyTrack()"
             @split-at="splitAtPointer"
             @drop-clip="dropClip"
             @set-clip-locked="setClipLocked"
@@ -953,6 +963,7 @@ watch(
     </div>
 
     <EditorStatusToasts ref="statusToasts" :animate="settings.animationsEnabled" />
+    <EditorShortcutsDialog v-model:show="showShortcutsDialog" />
 
     <EditorExportDialog
       :show="showExportDialog"

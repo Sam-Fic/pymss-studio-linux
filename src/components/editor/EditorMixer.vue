@@ -2,10 +2,12 @@
 import { computed, h, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { AddOutline, EllipsisHorizontal, FolderOpenOutline, LockClosedOutline, MicOutline, RemoveOutline, ScanOutline, SwapHorizontalOutline, SwapVerticalOutline } from '@vicons/ionicons5'
-import { NIcon, type DropdownOption } from 'naive-ui'
+import type { DropdownOption } from 'naive-ui'
+import NIcon from '@/components/AppIcon.vue'
 import type { EditorClip, EditorClipDrop, EditorSource, EditorTimelineTool, EditorTrack } from '@/types/editor'
 import EditorWaveform from '@/components/editor/EditorWaveform.vue'
-import { formatVolumeDb } from '@/utils/editorMeter'
+import EditorLevelMeter from '@/components/editor/EditorLevelMeter.vue'
+import { formatLevel, formatVolumeDb } from '@/utils/editorMeter'
 import { editorClipShortcutLabel, type EditorClipCommand } from '@/utils/editorClipShortcuts'
 import { formatTime, formatTimecode } from '@/utils/editorTime'
 import {
@@ -58,6 +60,7 @@ const emit = defineEmits<{
   setClipMuted: [trackId: string, clipId: string, muted: boolean]
   importTracks: []
   addRecordingTrack: []
+  addEmptyTrack: []
   resizeHeader: [width: number]
   resetHeaderWidth: []
   renameTrack: [trackId: string, name: string, commit?: boolean]
@@ -81,6 +84,7 @@ const emit = defineEmits<{
     patch: Partial<Pick<EditorClip, 'start' | 'offset' | 'duration'>>
   }]
   commitClipEdit: [cancelled: boolean]
+  setClipFades: [payload: { trackId: string; clipId: string; patch: { fadeIn?: number; fadeOut?: number } }]
 }>()
 
 const { t } = useI18n()
@@ -136,7 +140,12 @@ const laneWidth = computed(() => {
   // Rounding keeps a fitted lane from overflowing the viewport by a fraction of a pixel.
   return Math.max(1, Math.round(Math.max(contentWidth, viewportLaneWidth)))
 })
-const playheadLeft = computed(() => headerWidth.value + Math.max(0, props.currentTime * props.pixelsPerSecond))
+// Markers stay inside the lane: a pixel past its end overflows a fitted timeline, and the
+// resulting scrollbars keep refitting the zoom.
+function laneMarkerLeft(time: number, markerWidth: number) {
+  return headerWidth.value + Math.min(Math.max(0, time * props.pixelsPerSecond), laneWidth.value - markerWidth)
+}
+const playheadLeft = computed(() => laneMarkerLeft(props.currentTime, 2))
 const hasSolo = computed(() => props.tracks.some((track) => track.solo))
 const dropTargetTrackId = ref<string | null>(null)
 const fallbackDropSourceId = ref<string | null>(null)
@@ -464,6 +473,95 @@ function beginClipPointer(event: PointerEvent, track: EditorTrack, clip: EditorC
   window.addEventListener('blur', cancelClipPointer)
 }
 
+type FadeEdge = 'fadeIn' | 'fadeOut'
+const FADE_EDGES: readonly FadeEdge[] = ['fadeIn', 'fadeOut']
+const FADE_KEY_STEP_SECONDS = 0.05
+let fadeDrag: {
+  pointerId: number
+  target: HTMLElement
+  trackId: string
+  clipId: string
+  edge: FadeEdge
+  clientX: number
+  initial: number
+  max: number
+} | null = null
+
+function fadeWidth(clip: EditorClip, edge: FadeEdge) {
+  return Math.min(clipWaveWidth(clip), Math.max(0, Number(clip[edge] || 0)) * props.pixelsPerSecond)
+}
+
+/** Longest fade for this edge that still ends where the opposite fade begins. */
+function fadeLimit(clip: EditorClip, edge: FadeEdge) {
+  const opposite = edge === 'fadeIn' ? clip.fadeOut : clip.fadeIn
+  return Math.max(0, Number(clip.duration || 0) - Math.max(0, Number(opposite || 0)))
+}
+
+function beginFadeDrag(event: PointerEvent, track: EditorTrack, clip: EditorClip, edge: FadeEdge) {
+  if (event.button !== 0 || fadeDrag || clipEditState) return
+  event.preventDefault()
+  event.stopPropagation()
+  focusTimeline()
+  emit('selectClip', { trackId: track.id, clipId: clip.id })
+  if (props.editingDisabled || clip.locked) return
+  const target = event.currentTarget as HTMLElement
+  target.setPointerCapture(event.pointerId)
+  fadeDrag = {
+    pointerId: event.pointerId,
+    target,
+    trackId: track.id,
+    clipId: clip.id,
+    edge,
+    clientX: event.clientX,
+    initial: Math.max(0, Number(clip[edge] || 0)),
+    max: fadeLimit(clip, edge),
+  }
+  emit('beginClipEdit')
+  target.addEventListener('pointermove', moveFadeDrag)
+  target.addEventListener('pointerup', finishFadeDrag)
+  target.addEventListener('pointercancel', cancelFadeDrag)
+  target.addEventListener('lostpointercapture', finishFadeDrag)
+}
+
+function moveFadeDrag(event: PointerEvent) {
+  const active = fadeDrag
+  if (!active || event.pointerId !== active.pointerId) return
+  // The fade-in handle follows the pointer to the right; the fade-out handle to the left.
+  const delta = (event.clientX - active.clientX) / props.pixelsPerSecond
+  const value = Math.min(active.max, Math.max(0, active.initial + (active.edge === 'fadeIn' ? delta : -delta)))
+  emit('setClipFades', { trackId: active.trackId, clipId: active.clipId, patch: { [active.edge]: value } })
+}
+
+function endFadeDrag(cancelled: boolean) {
+  const active = fadeDrag
+  if (!active) return
+  fadeDrag = null
+  active.target.removeEventListener('pointermove', moveFadeDrag)
+  active.target.removeEventListener('pointerup', finishFadeDrag)
+  active.target.removeEventListener('pointercancel', cancelFadeDrag)
+  active.target.removeEventListener('lostpointercapture', finishFadeDrag)
+  if (active.target.hasPointerCapture(active.pointerId)) active.target.releasePointerCapture(active.pointerId)
+  emit('commitClipEdit', cancelled)
+}
+
+function finishFadeDrag() {
+  endFadeDrag(false)
+}
+
+function cancelFadeDrag() {
+  endFadeDrag(true)
+}
+
+function nudgeFade(event: KeyboardEvent, track: EditorTrack, clip: EditorClip, edge: FadeEdge) {
+  const direction = event.key === 'ArrowLeft' ? -1 : event.key === 'ArrowRight' ? 1 : 0
+  if (!direction || props.editingDisabled || clip.locked) return
+  event.preventDefault()
+  event.stopPropagation()
+  const step = (event.shiftKey ? 10 : 1) * FADE_KEY_STEP_SECONDS * (edge === 'fadeIn' ? direction : -direction)
+  const value = Math.min(fadeLimit(clip, edge), Math.max(0, Number(clip[edge] || 0) + step))
+  emit('setClipFades', { trackId: track.id, clipId: clip.id, patch: { [edge]: value } })
+}
+
 const razorSnapTargets = computed(() => timelineClipEdges(props.tracks, props.sourceMap))
 
 function clipPointerTime(clip: EditorClip, clientX: number, element: HTMLElement) {
@@ -649,24 +747,6 @@ function trackLevel(trackId: string) {
   return props.trackLevels[trackId] || [0, 0]
 }
 
-function clamp(value: number, min: number, max: number) {
-  return Math.min(max, Math.max(min, value))
-}
-
-function trackMeterPeak(trackId: string) {
-  const [left, right] = trackLevel(trackId)
-  return Math.max(left, right)
-}
-
-function trackMeterStyle(trackId: string, channel: 0 | 1) {
-  const raw = trackLevel(trackId)[channel]
-  const normalized = clamp(raw > 0.012 ? Math.max(raw, 0.08) : 0, 0, 1)
-  return {
-    transform: `scaleY(${normalized})`,
-    opacity: normalized > 0 ? 1 : 0,
-  }
-}
-
 function rowClass(track: EditorTrack) {
   return {
     'track-row--selected': track.id === props.selectedTrackId,
@@ -726,9 +806,13 @@ function handleTimelineWheel(event: WheelEvent) {
   const element = scrollEl.value
   if (!element) return
 
-  if (event.altKey && !event.ctrlKey && !event.metaKey) {
+  // Alt or Ctrl+Shift resizes every track. Chromium on Windows reports Shift+wheel on the X axis.
+  const trackHeightWheel = (event.altKey && !event.ctrlKey && !event.metaKey)
+    || ((event.ctrlKey || event.metaKey) && event.shiftKey && !event.altKey)
+  if (trackHeightWheel) {
     if (event.cancelable) event.preventDefault()
-    if (event.deltaY && !props.editingDisabled) scaleTrackHeightsFromWheel(event.deltaY < 0 ? 'in' : 'out')
+    const delta = event.deltaY || event.deltaX
+    if (delta && !props.editingDisabled) scaleTrackHeightsFromWheel(delta < 0 ? 'in' : 'out')
     return
   }
 
@@ -827,12 +911,14 @@ function nudgeHeaderWidth(event: KeyboardEvent) {
 }
 
 const addTrackOptions = computed<DropdownOption[]>(() => [
+  { key: 'empty', label: t('editor.addTrackEmpty'), icon: () => h(NIcon, null, { default: () => h(AddOutline) }) },
   { key: 'import', label: t('editor.addTrackImport'), icon: () => h(NIcon, null, { default: () => h(FolderOpenOutline) }) },
   { key: 'recording', label: t('editor.addTrackRecording'), icon: () => h(NIcon, null, { default: () => h(MicOutline) }) },
 ])
 
 function handleAddTrack(key: string | number) {
-  if (key === 'import') emit('importTracks')
+  if (key === 'empty') emit('addEmptyTrack')
+  else if (key === 'import') emit('importTracks')
   else if (key === 'recording') emit('addRecordingTrack')
 }
 
@@ -1043,14 +1129,13 @@ defineExpose({
                 <small v-if="!sourceMissing(track) && clipsForTrack(track).length" class="track-row__gain">{{ formatVolumeDb(track.volume) }}</small>
               </div>
             </div>
-            <div
+            <EditorLevelMeter
               class="track-meter"
-              :class="{ 'track-meter--active': trackMeterPeak(track.id) > 0.02 }"
-              :title="`${Math.round(trackLevel(track.id)[0] * 100)} / ${Math.round(trackLevel(track.id)[1] * 100)}`"
-            >
-              <span class="track-meter__bar"><i :style="trackMeterStyle(track.id, 0)" /></span>
-              <span class="track-meter__bar"><i :style="trackMeterStyle(track.id, 1)" /></span>
-            </div>
+              :levels="trackLevel(track.id)"
+              role="group"
+              :aria-label="t('editor.channelLevel')"
+              :title="t('editor.channelLevelStereo', { left: formatLevel(trackLevel(track.id)[0]), right: formatLevel(trackLevel(track.id)[1]) })"
+            />
           </div>
 
           <div class="track-row__lane" :data-clip-lane="track.id" @click="seekFromEvent">
@@ -1093,6 +1178,39 @@ defineExpose({
                   @pointerdown.stop="beginClipPointer($event, track, clip, 'trim-start')"
                   @click.stop
                 />
+                <template v-if="timelineTool === 'selection' && sourceForClip(clip) && !sourceForClip(clip)?.missing">
+                  <svg
+                    v-if="clip.fadeIn > 0 || clip.fadeOut > 0"
+                    class="track-wave__fades"
+                    :viewBox="`0 0 ${Math.max(1, clipWaveWidth(clip))} 100`"
+                    preserveAspectRatio="none"
+                    aria-hidden="true"
+                  >
+                    <template v-if="clip.fadeIn > 0">
+                      <polygon class="track-wave__fade-shade" :points="`0,0 ${fadeWidth(clip, 'fadeIn')},0 0,100`" />
+                      <line class="track-wave__fade-line" x1="0" y1="100" :x2="fadeWidth(clip, 'fadeIn')" y2="0" />
+                    </template>
+                    <template v-if="clip.fadeOut > 0">
+                      <polygon class="track-wave__fade-shade" :points="`${clipWaveWidth(clip) - fadeWidth(clip, 'fadeOut')},0 ${clipWaveWidth(clip)},0 ${clipWaveWidth(clip)},100`" />
+                      <line class="track-wave__fade-line" :x1="clipWaveWidth(clip) - fadeWidth(clip, 'fadeOut')" y1="0" :x2="clipWaveWidth(clip)" y2="100" />
+                    </template>
+                  </svg>
+                  <button
+                    v-for="edge in FADE_EDGES"
+                    :key="edge"
+                    class="track-wave__fade-handle"
+                    :class="[`track-wave__fade-handle--${edge === 'fadeIn' ? 'in' : 'out'}`, { 'track-wave__fade-handle--set': clip[edge] > 0 }]"
+                    :style="edge === 'fadeIn' ? { left: `${fadeWidth(clip, edge)}px` } : { right: `${fadeWidth(clip, edge)}px` }"
+                    type="button"
+                    :disabled="clip.locked || editingDisabled"
+                    :aria-label="t(edge === 'fadeIn' ? 'editor.clipFadeInHandle' : 'editor.clipFadeOutHandle', { seconds: Number(clip[edge] || 0).toFixed(2) })"
+                    :title="t(edge === 'fadeIn' ? 'editor.clipFadeInHandle' : 'editor.clipFadeOutHandle', { seconds: Number(clip[edge] || 0).toFixed(2) })"
+                    aria-keyshortcuts="ArrowLeft ArrowRight Shift+ArrowLeft Shift+ArrowRight"
+                    @keydown="nudgeFade($event, track, clip, edge)"
+                    @pointerdown.stop="beginFadeDrag($event, track, clip, edge)"
+                    @click.stop
+                  />
+                </template>
                 <div v-if="!sourceForClip(clip)?.missing" class="track-wave__label" aria-hidden="true">
                   <n-icon v-if="clip.locked" :component="LockClosedOutline" class="track-wave__lock" />
                   <span v-if="clipWaveWidth(clip) >= 96">{{ sourceForClip(clip)?.name || track.name }}</span>
@@ -1111,6 +1229,7 @@ defineExpose({
                     :fade-in="clip.fadeIn"
                     :fade-out="clip.fadeOut"
                     :color="clipColor(clip, track)"
+                    :source-path="sourceForClip(clip)?.path"
                   />
                   <div v-else-if="sourceForClip(clip)?.missing" class="track-wave__offline">
                     <strong>{{ t('editor.laneAudioOffline') }}</strong>
@@ -1192,7 +1311,7 @@ defineExpose({
                 v-if="!clipsForTrack(track).length && recordingPreview?.trackId !== track.id"
                 class="track-wave__empty"
               >
-                {{ track.role === 'recording' ? t('editor.recordingTrackReadyHint') : t('editor.laneNoAudio') }}
+                {{ track.role === 'recording' ? t('editor.recordingTrackReadyHint') : track.sourceId ? t('editor.laneNoAudio') : t('editor.emptyTrackHint') }}
               </div>
             </div>
           </div>
@@ -1209,7 +1328,7 @@ defineExpose({
           v-if="snappingEnabled && clipSnapTime !== null"
           class="clip-snap-line"
           aria-hidden="true"
-          :style="{ transform: `translateX(${headerWidth + clipSnapTime * pixelsPerSecond}px)` }"
+          :style="{ transform: `translateX(${laneMarkerLeft(clipSnapTime, 1)}px)` }"
         />
       </div>
 
@@ -1256,7 +1375,7 @@ defineExpose({
         <button type="button" class="timeline-zoom__button" :aria-label="t('editor.zoomIn')" :title="t('editor.zoomIn')" @keydown.space.stop @click="emit('zoomIn')"><n-icon :component="AddOutline" /></button>
       </div>
       <span class="timeline-zoom__divider" aria-hidden="true" />
-      <div class="timeline-zoom__group" role="group" :aria-label="t('editor.trackHeight')" :title="`${t('editor.trackHeight')} (Alt + ${t('editor.mouseWheel')})`">
+      <div class="timeline-zoom__group" role="group" :aria-label="t('editor.trackHeight')" :title="`${t('editor.trackHeight')} (Alt + ${t('editor.mouseWheel')} / Ctrl + Shift + ${t('editor.mouseWheel')})`">
         <n-icon :component="SwapVerticalOutline" class="timeline-zoom__icon" aria-hidden="true" />
         <button type="button" class="timeline-zoom__button" :disabled="editingDisabled || trackHeightsAtMinimum" :aria-label="t('editor.trackHeightDecrease')" :title="t('editor.trackHeightDecrease')" @keydown.space.stop @click="scaleTrackHeights('out')"><n-icon :component="RemoveOutline" /></button>
         <button type="button" class="timeline-zoom__button" :disabled="editingDisabled" :aria-pressed="tracksFitView" :aria-label="t('editor.trackHeightFit')" :title="t('editor.trackHeightFit')" @keydown.space.stop @click="fitTrackHeights"><n-icon :component="ScanOutline" /></button>
@@ -1555,7 +1674,8 @@ defineExpose({
   white-space: nowrap;
 }
 
-.ruler-tick--end { padding-inline: 0; }
+/* Drawn inside the lane, like the playhead (see laneMarkerLeft). */
+.ruler-tick--end { padding-inline: 0; margin-inline-start: -1px; }
 
 .ruler-tick--end .ruler-tick__label {
   position: absolute;
@@ -1824,42 +1944,13 @@ defineExpose({
 }
 
 .track-meter {
-  display: grid;
-  grid-template-columns: repeat(2, 3px);
-  gap: 2px;
-  align-items: end;
-  justify-content: center;
-  min-height: 100%;
+  --level-meter-gap: 2px;
+  --level-meter-radius: 999px;
+  --level-meter-border: 0;
+  --level-meter-unlit: color-mix(in srgb, var(--on-surface-muted) 12%, var(--surface-1));
+  width: 8px;
   flex-shrink: 0;
   align-self: stretch;
-  opacity: 1;
-}
-
-.track-meter__bar {
-  position: relative;
-  width: 3px;
-  height: 100%;
-  overflow: hidden;
-  border-radius: 999px;
-  background: color-mix(in srgb, var(--on-surface-muted) 10%, transparent);
-}
-
-.track-meter--active {
-  opacity: 1;
-}
-
-.track-meter--active .track-meter__bar {
-  background: color-mix(in srgb, var(--on-surface-muted) 12%, transparent);
-}
-
-.track-meter__bar i {
-  position: absolute;
-  inset: 0;
-  transform-origin: center bottom;
-  border-radius: inherit;
-  opacity: 0;
-  background: linear-gradient(180deg, rgba(255, 106, 106, 0.95), rgba(255, 170, 102, 0.92) 52%, rgba(92, 214, 132, 0.9));
-  transition: transform 70ms linear, opacity 90ms linear;
 }
 
 .track-row__lane {
@@ -2031,6 +2122,53 @@ defineExpose({
   font-weight: 600;
   white-space: nowrap;
   text-overflow: ellipsis;
+}
+
+/* Linear fades: the shaded corner is the attenuated part, the line is the gain ramp. */
+.track-wave__fades {
+  position: absolute;
+  inset: 0;
+  z-index: 3;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+  pointer-events: none;
+}
+
+.track-wave__fade-shade {
+  fill: color-mix(in srgb, var(--surface) 46%, transparent);
+}
+
+.track-wave__fade-line {
+  stroke: color-mix(in srgb, var(--on-surface) 70%, var(--clip-tint));
+  stroke-width: 1.5;
+  vector-effect: non-scaling-stroke;
+}
+
+.track-wave__fade-handle {
+  position: absolute;
+  top: 0;
+  z-index: 5;
+  width: 9px;
+  height: 9px;
+  padding: 0;
+  border: 1px solid color-mix(in srgb, var(--on-surface) 55%, var(--clip-tint));
+  border-radius: 2px;
+  background: var(--surface-1);
+  cursor: ew-resize;
+  opacity: 0;
+  touch-action: none;
+}
+
+.track-wave__clip:hover .track-wave__fade-handle,
+.track-wave__clip--selected .track-wave__fade-handle,
+.track-wave__fade-handle--set,
+.track-wave__fade-handle:focus-visible {
+  opacity: 1;
+}
+
+.track-wave__fade-handle:disabled {
+  cursor: default;
 }
 
 .track-wave__trim {

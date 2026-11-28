@@ -1,5 +1,6 @@
 import { defineStore } from 'pinia'
 import { masterLimiterRenderRate, normalizeMasterLimiter } from '@/utils/masterLimiter'
+import { invalidateWaveformDetail } from '@/utils/editorWaveformDetail'
 import { createLogger } from '@/utils/logger'
 import { normalizeTrackHeight } from '@/utils/editorTrackHeight'
 import { clonePluginChain, hasEditorPlugins, neutralPluginRenderProject, normalizePluginChain, pluginProcessingProject, projectPluginSlots, pluginProjectVersion } from '@/utils/editorPlugins'
@@ -1288,6 +1289,8 @@ export const useEditorStore = defineStore('editor', () => {
     const source = session.value.sources.find((item) => item.id === sourceId)
     if (!source || source.missing || (!refresh && hasRenderablePeaks(source))) return source || null
 
+    // A refresh follows a file replaced in place; its detailed peaks are stale too.
+    if (refresh) invalidateWaveformDetail(source.path)
     if (!refresh) {
       const cachedPeaks = await loadPeaksFromCache(source.peaksPath, source.path)
       if (cachedPeaks?.peaks.length && cachedPeaksMatchSource(source, cachedPeaks)) {
@@ -1490,7 +1493,9 @@ export const useEditorStore = defineStore('editor', () => {
       const duration = Number(metadata.duration)
       const sampleRate = Number(metadata.sampleRate)
       const channels = Number(metadata.channels)
-      if (existing.duration !== duration || existing.sampleRate !== sampleRate || existing.channels !== channels) {
+      // Durations stored by older projects can differ from a fresh probe by less than a sample.
+      const durationChanged = Math.abs(existing.duration - duration) * Math.max(sampleRate, 1) >= 0.5
+      if (durationChanged || existing.sampleRate !== sampleRate || existing.channels !== channels) {
         pushHistory()
         existing.duration = duration
         existing.sampleRate = sampleRate
@@ -1579,6 +1584,31 @@ export const useEditorStore = defineStore('editor', () => {
       fadeOut: 0,
       clips: [],
     }
+  }
+
+  function addEmptyTrack() {
+    if (!session.value) throw new Error('Editor session is not loaded')
+    pushHistory()
+    const track: EditorTrack = {
+      id: makeId('track'),
+      sourceId: '',
+      role: 'reference',
+      type: 'audio',
+      name: String(i18n.global.t('editor.emptyTrackName', { index: session.value.tracks.length + 1 })),
+      autoName: false,
+      color: trackColor('reference'),
+      volume: 1,
+      pan: 0,
+      muted: false,
+      solo: false,
+      fadeIn: 0,
+      fadeOut: 0,
+      clips: [],
+    }
+    session.value.tracks.push(track)
+    selectTrack(track.id)
+    scheduleSave()
+    return track
   }
 
   function addRecordingTrack() {
@@ -2484,6 +2514,7 @@ export const useEditorStore = defineStore('editor', () => {
     ensureSourceByPath,
     addReferenceSourceByPath,
     addTrackFromSourceId,
+    addEmptyTrack,
     addRecordingTrack,
     addRecordingClip,
     scanAssets,

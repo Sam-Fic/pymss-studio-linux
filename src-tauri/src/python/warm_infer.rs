@@ -3,7 +3,8 @@ use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsString;
 use std::io::Write;
 use std::process::{ChildStdin, Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -17,7 +18,8 @@ use crate::session_log;
 use crate::state::{AppState, SharedChild};
 
 use super::{
-    acquire_application_operation, acquire_worker_runtime_access, build_worker_command,
+    acquire_application_operation, acquire_worker_runtime_access, attach_cancel_request,
+    build_worker_command, cancel_request_path,
     emit_batch_stderr, emit_task_error_details_to_all, emit_task_error_to_all,
     forward_python_terminal_log, is_background_terminal_event, is_rocm_offload_arch_diagnostic,
     log_worker_event_with_scope,
@@ -63,9 +65,33 @@ struct WarmSession {
     stderr_task_ids: Arc<Mutex<Vec<String>>>,
     stderr_fault: Arc<AtomicI32>,
     stderr_drained: Receiver<()>,
+    /// Shared runtime lease kept while the process sits idle with the runtime's modules loaded,
+    /// so the CLI cannot replace them underneath it. Released after the process stops.
+    idle_lease: Vec<Arc<std::fs::File>>,
 }
 
 static IDLE_SESSION: Mutex<Option<WarmSession>> = Mutex::new(None);
+/// Identifies the session currently parked in the idle slot for its release watcher.
+static IDLE_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+/// Stops the parked process when the CLI asks for exclusive runtime access. The watcher ends as
+/// soon as the slot is emptied or refilled by a later job.
+fn watch_idle_release(root: PathBuf, generation: u64) {
+    std::thread::spawn(move || loop {
+        std::thread::sleep(Duration::from_millis(500));
+        let mut idle = IDLE_SESSION.lock().unwrap_or_else(|err| err.into_inner());
+        if idle.is_none() || IDLE_GENERATION.load(Ordering::Acquire) != generation {
+            return;
+        }
+        if crate::cli_access::runtime_release_requested(&root) {
+            let session = idle.take();
+            drop(idle);
+            // Dropping stops the process before its runtime lease is released.
+            drop(session);
+            return;
+        }
+    });
+}
 
 impl WarmSession {
     fn exited(&self) -> AppResult<bool> {
@@ -171,6 +197,7 @@ fn open_session(app: &AppHandle, operation_id: &str) -> AppResult<WarmSession> {
         stderr_task_ids,
         stderr_fault,
         stderr_drained,
+        idle_lease: Vec::new(),
     })
 }
 
@@ -178,9 +205,11 @@ pub(super) fn spawn_background(
     app: AppHandle,
     state: State<'_, AppState>,
     task_id: String,
-    payload: Value,
+    mut payload: Value,
     operation_id: String,
 ) -> AppResult<()> {
+    let cancel_request = cancel_request_path(&operation_id);
+    attach_cancel_request(&mut payload, &cancel_request)?;
     let application_access = acquire_application_operation()?;
     let runtime_access = acquire_worker_runtime_access(&app, "infer", &payload)?;
     let release_event = runtime_access
@@ -189,7 +218,7 @@ pub(super) fn spawn_background(
     let registered_ids = registered_task_ids(&task_id, &payload);
     let launch = Arc::new(tauri::async_runtime::Mutex::new(()));
     let launching = launch.try_lock().expect("new inference launch lock");
-    reserve_job(&state, &registered_ids, Arc::clone(&launch))?;
+    reserve_job(&state, &registered_ids, Arc::clone(&launch), cancel_request)?;
     let session = open_session(&app, &operation_id).and_then(|session| {
         session.set_stderr_tasks(&registered_ids);
         let mut tasks = state
@@ -239,7 +268,15 @@ pub(super) fn spawn_background(
             // Runtime maintenance can retire it once this job releases its lease.
             let mut idle = IDLE_SESSION.lock().unwrap_or_else(|err| err.into_inner());
             if RUNTIME_ACCESS.lock().is_ok_and(|access| access.users == 1) && idle.is_none() {
+                #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+                if let Some(access) = runtime_access.as_ref() {
+                    session.idle_lease = access.external.clone();
+                }
                 *idle = Some(session);
+                let generation = IDLE_GENERATION.fetch_add(1, Ordering::AcqRel) + 1;
+                if let Ok(root) = crate::storage::runtime_envs_dir(&app) {
+                    watch_idle_release(root, generation);
+                }
             } else {
                 drop(idle);
                 drop(session);
@@ -306,6 +343,7 @@ fn reserve_job(
     state: &AppState,
     ids: &[String],
     launch: Arc<tauri::async_runtime::Mutex<()>>,
+    cancel_request: PathBuf,
 ) -> AppResult<()> {
     let tasks = state
         .tasks
@@ -326,6 +364,7 @@ fn reserve_job(
         runtime_tree: None,
         completion: None,
         inference_launch: Some(launch),
+        cancel_request: Some(cancel_request),
     });
     for id in ids {
         background.insert(id.clone(), Arc::clone(&record));
@@ -495,7 +534,7 @@ mod tests {
         ];
         let launch = Arc::new(tauri::async_runtime::Mutex::new(()));
         let starting = launch.try_lock().unwrap();
-        reserve_job(&state, &ids, Arc::clone(&launch)).unwrap();
+        reserve_job(&state, &ids, Arc::clone(&launch), std::path::PathBuf::from("cancel-root")).unwrap();
         assert!(state.tasks.lock().unwrap().is_empty());
         let member_launch = background_inference_launch(&ids[1]).unwrap();
         assert!(Arc::ptr_eq(&member_launch, &launch));
@@ -503,7 +542,8 @@ mod tests {
         assert!(reserve_job(
             &state,
             &ids[1..],
-            Arc::new(tauri::async_runtime::Mutex::new(()))
+            Arc::new(tauri::async_runtime::Mutex::new(())),
+            std::path::PathBuf::from("cancel-member"),
         )
         .is_err());
         drop(starting);

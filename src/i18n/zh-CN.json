@@ -8,7 +8,9 @@
     "taskStatus": "任务{status}：{name}",
     "tasksStatus": "{count} 个任务{status}",
     "downloadStatus": "模型{status}：{name}",
-    "downloadsStatus": "{count} 个模型{status}"
+    "downloadsStatus": "{count} 个模型{status}",
+    "skipToContent": "跳到主内容",
+    "primaryNavigation": "主导航"
   },
   "app": {
     "name": "Pymss Studio",
@@ -749,6 +751,10 @@
     "trackHeightResize": "调整“{name}”音轨高度",
     "trackHeightResizeHint": "拖动调整音轨高度，双击恢复",
     "addTrack": "添加音轨",
+    "followPlayback": "播放时跟随播放光标翻页",
+    "clipFadeInHandle": "淡入：{seconds} 秒。拖动或按方向键调整",
+    "clipFadeOutHandle": "淡出：{seconds} 秒。拖动或按方向键调整",
+    "addTrackEmpty": "空音轨",
     "addTrackImport": "导入音频为新音轨",
     "addTrackRecording": "添加录音轨",
     "mixerPanel": "混音台",
@@ -879,6 +885,8 @@
     "recordingDeviceFallback": "音频输入设备 {index}",
     "recordingInputLevel": "输入电平",
     "recordingHint": "从当前播放头开始录制；选中录音轨时将覆盖同一时段，否则自动新建录音轨。",
+    "emptyTrackHint": "将素材或片段拖到这里",
+    "emptyTrackName": "音轨 {index}",
     "recordingTrackName": "录音 {index}",
     "recordingAddTrack": "新建录音轨",
     "recordingTrackAdded": "已新建录音轨：{name}",
@@ -1097,6 +1105,28 @@
       "removeScanBlacklistNamed": "将“{name}”移出黑名单",
       "removeScanBlacklist": "移出",
       "scanBlacklistRemoved": "已移出黑名单，请重新扫描以重试此项。"
+    },
+    "shortcuts": {
+      "title": "键盘快捷键",
+      "or": "或",
+      "keySpace": "空格",
+      "groupPlayback": "播放与定位",
+      "groupEditing": "编辑",
+      "groupTracks": "音轨",
+      "groupView": "工具与视图",
+      "togglePlay": "播放或暂停",
+      "toStart": "回到开头",
+      "seekBackward": "后退 1 秒",
+      "seekForward": "前进 1 秒",
+      "seekBackwardLong": "后退 5 秒",
+      "seekForwardLong": "前进 5 秒",
+      "previousClipEdge": "跳到上一个片段边界",
+      "nextClipEdge": "跳到下一个片段边界",
+      "toggleMute": "切换所选音轨静音",
+      "toggleSolo": "切换所选音轨独奏",
+      "toggleAssets": "显示或隐藏资产库",
+      "toggleMixer": "显示或隐藏混音台",
+      "toggleInspector": "显示或隐藏检查器"
     }
   },
   "settings": {
