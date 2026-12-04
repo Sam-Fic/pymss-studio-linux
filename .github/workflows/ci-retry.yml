@@ -1,0 +1,82 @@
+name: 🔁 Retry stalled CI runs
+
+# Upstream's ci.yml asks for hosted macOS arm64 runners. When GitHub has no
+# capacity, those jobs are cancelled before any step runs
+# ("The job was not acquired by Runner of type hosted even after multiple
+# attempts"), which turns an otherwise green run red. Nothing is wrong with the
+# code, so re-queue only those runs. Any job that actually executed steps and
+# failed is a real failure and is left alone.
+#
+# This file is additive: upstream ci.yml stays untouched so `main` can be merged
+# with pymss-project/pymss-studio without conflicts.
+
+on:
+  schedule:
+    - cron: '0 */6 * * *'
+  workflow_dispatch:
+    inputs:
+      lookback_hours:
+        description: 'How many hours back to look for stalled runs'
+        required: false
+        default: '36'
+        type: string
+
+permissions:
+  actions: write
+  contents: read
+
+concurrency:
+  group: ci-retry
+  cancel-in-progress: false
+
+jobs:
+  retry:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      REPO: ${{ github.repository }}
+      INPUT_LOOKBACK_HOURS: ${{ inputs.lookback_hours }}
+    steps:
+      - name: Re-queue CI runs whose only failures never reached a runner
+        run: |
+          set -euo pipefail
+          lookback="${INPUT_LOOKBACK_HOURS:-36}"
+          [[ "$lookback" =~ ^[0-9]+$ ]] || lookback=36
+          cutoff="$(date -u -d "$lookback hours ago" +%Y-%m-%dT%H:%M:%SZ)"
+          echo "Looking at unsuccessful CI runs created after $cutoff"
+
+          retried=0
+          considered=0
+
+          while IFS=$'\t' read -r id attempt created conclusion; do
+            [[ -z "${id:-}" ]] && continue
+            [[ "$created" < "$cutoff" ]] && continue
+            [[ "$attempt" -ge 3 ]] && continue
+            considered=$((considered + 1))
+
+            jobs_json="$(gh api "repos/$REPO/actions/runs/$id/jobs")"
+            bad="$(jq '[.jobs[] | select(.conclusion != null and .conclusion != "success" and .conclusion != "skipped")] | length' <<<"$jobs_json")"
+            starved="$(jq '[.jobs[] | select(.conclusion == "cancelled" and (.steps | length) == 0)] | length' <<<"$jobs_json")"
+
+            if [[ "$bad" -gt 0 && "$bad" -eq "$starved" ]]; then
+              echo "::notice::Re-queueing run $id (attempt $attempt, $conclusion): $bad job(s) never reached a runner"
+              # --failed touches only the cancelled jobs; fall back to a full rerun
+              # if the CLI refuses because nothing counts as "failed".
+              gh run rerun "$id" --repo "$REPO" --failed \
+                || gh run rerun "$id" --repo "$REPO" \
+                || echo "::warning::Could not re-queue $id"
+              retried=$((retried + 1))
+            elif [[ "$bad" -eq 0 ]]; then
+              echo "Leaving run $id alone: no non-successful job found"
+            else
+              echo "Leaving run $id alone: $((bad - starved)) job(s) executed steps and failed, so it is a real build failure"
+            fi
+          done < <(gh api "repos/$REPO/actions/workflows/ci.yml/runs?per_page=30" \
+            --jq '.workflow_runs[] | select(.conclusion != null and .conclusion != "success") | [.id, .run_attempt, .created_at, .conclusion] | @tsv')
+
+          {
+            echo "### CI retry result"
+            echo "- unsuccessful runs considered: $considered"
+            echo "- re-queued: $retried"
+          } >> "$GITHUB_STEP_SUMMARY"
