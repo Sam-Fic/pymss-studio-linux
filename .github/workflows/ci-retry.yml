@@ -52,7 +52,11 @@ jobs:
           while IFS=$'\t' read -r id attempt created conclusion; do
             [[ -z "${id:-}" ]] && continue
             [[ "$created" < "$cutoff" ]] && continue
-            [[ "$attempt" -ge 3 ]] && continue
+            # arm64 macOS capacity is erratic: three runs on 2026-12-04 needed two
+            # to three attempts each. Allow up to eight re-queues before giving up;
+            # a cancelled-with-zero-steps job never consumed compute, so retrying
+            # is cheap and cannot mask a real failure.
+            [[ "$attempt" -ge 8 ]] && continue
             considered=$((considered + 1))
 
             jobs_json="$(gh api "repos/$REPO/actions/runs/$id/jobs")"
