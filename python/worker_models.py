@@ -1136,7 +1136,8 @@ def cmd_env_info() -> int:
         "xpuDevices": [],
         "xpuDeviceCountError": None,
         "xpuDeviceNamesError": None,
-        "mlxAvailable": import_available("mlx"),
+        # pymss runs MLX models through Apple Silicon MPS; mlx also publishes Linux wheels.
+        "mlxAvailable": sys.platform == "darwin" and import_available("mlx"),
         "avAvailable": import_available("av"),
         "librosaAvailable": import_available("librosa"),
     }
@@ -1191,6 +1192,8 @@ def cmd_env_info() -> int:
         payload.update(_xpu_env_fields(torch))
     except Exception as exc:
         payload["torchError"] = str(exc)
+    from worker_accelerators import accelerator_inventory
+    payload["accelerators"] = accelerator_inventory(sys.modules.get("torch") if payload["torchAvailable"] else None, payload)
 
     if payload["pymssAvailable"]:
         from worker_plugins import register_cli_environment
@@ -1707,8 +1710,9 @@ def _walk_model_directories(root: Path, resolved_root: Path) -> Iterator[tuple[P
             dirnames.clear()
             continue
         # os.walk does not exclude Windows junctions when followlinks is false.
+        # Path.is_junction is new in Python 3.12; a registered environment may run 3.11.
         dirnames[:] = [name for name in dirnames if not (
-            (directory / name).is_symlink() or (directory / name).is_junction()
+            (directory / name).is_symlink() or getattr(directory / name, "is_junction", lambda: False)()
         )]
         yield directory, dirnames, filenames
 

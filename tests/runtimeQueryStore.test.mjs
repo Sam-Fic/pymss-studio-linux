@@ -29,7 +29,7 @@ const vite = await createServer({
         return `
           let loadModels = async () => undefined
           export function __setLoadModelsForTest(next) { loadModels = next }
-          export function useModelStore() { return { loadModels } }
+          export function useModelStore() { return { loadModels, loadModelStorageSummary: async () => undefined } }
         `
       }
       if (!normalized.endsWith('/src/utils/events.ts')) return null
@@ -218,10 +218,14 @@ async function within(promise, label) {
   }
 }
 
+const accelerator = (backend, devices = [], extra = {}) => ({ backend, vendor: backend, available: true, devices, ...extra })
+const MPS = accelerator('mps')
+const MLX = accelerator('mlx')
+
 test('runtime changes reconcile incompatible device preferences and retain compatible choices', () => {
   setActivePinia(createPinia())
   const settings = useSettingsStore()
-  const cpu = { torchAvailable: true, torchBackend: 'cpu' }
+  const cpu = { torchAvailable: true, torchBackend: 'cpu', accelerators: [] }
   settings.defaultDevice = 'cuda:1'
   assert.deepEqual(settings.getRuntimeDeviceConfig(cpu), { device: 'auto', deviceIds: [0] })
   settings.reconcileRuntimeDevice(cpu)
@@ -230,19 +234,48 @@ test('runtime changes reconcile incompatible device preferences and retain compa
   settings.reconcileRuntimeDevice(cpu)
   assert.equal(settings.defaultDevice, 'cpu')
   settings.defaultDevice = 'cuda:1'
-  settings.reconcileRuntimeDevice({ torchAvailable: true, torchBackend: 'rocm' })
+  settings.reconcileRuntimeDevice({ torchAvailable: true, torchBackend: 'rocm', accelerators: [accelerator('rocm', [{ id: 0 }, { id: 1 }])] })
   assert.deepEqual(settings.getRuntimeDeviceConfig(), { device: 'cuda', deviceIds: [1] })
   settings.reconcileRuntimeDevice({ torchAvailable: false, torchBackend: 'missing' })
   assert.equal(settings.defaultDevice, 'cuda:1')
+  // A CUDA build whose GPU is momentarily unusable keeps the saved card.
+  settings.reconcileRuntimeDevice({ torchAvailable: true, torchBackend: 'cuda', accelerators: [accelerator('cuda', [], { available: false })] })
+  assert.equal(settings.defaultDevice, 'cuda:1')
   settings.defaultDevice = 'mps'
-  settings.reconcileRuntimeDevice({ ...cpu, mpsAvailable: true })
+  settings.reconcileRuntimeDevice({ ...cpu, mpsAvailable: true, accelerators: [MPS] })
   assert.equal(settings.defaultDevice, 'mps')
   settings.reconcileRuntimeDevice(cpu)
   assert.equal(settings.defaultDevice, 'auto')
   settings.defaultDevice = 'mlx'
-  settings.reconcileRuntimeDevice({ ...cpu, mlxAvailable: true })
+  settings.reconcileRuntimeDevice({ ...cpu, mlxAvailable: true, accelerators: [MLX] })
   assert.equal(settings.defaultDevice, 'mlx')
   settings.reconcileRuntimeDevice(cpu)
+  assert.equal(settings.defaultDevice, 'auto')
+  settings.$dispose()
+})
+
+test('vendor accelerators are offered per device and sent with their pymss device kind', () => {
+  setActivePinia(createPinia())
+  const settings = useSettingsStore()
+  const env = {
+    torchAvailable: true, torchBackend: 'cpu',
+    accelerators: [
+      accelerator('npu', [{ id: 0, name: 'Ascend910B', totalMemoryBytes: 64 * 1024 ** 3 }, { id: 1 }], { vendor: 'ascend' }),
+      { backend: 'musa', vendor: 'moore', available: false, devices: [], error: 'ImportError: libmusa.so' },
+    ],
+  }
+  const options = settings.deviceOptions(env)
+  assert.deepEqual(options.slice(2).map(option => [option.value, option.label]), [
+    ['npu:0', 'Ascend NPU 0: Ascend910B · 64.0 GB'],
+    ['npu:1', 'Ascend NPU 1'],
+  ])
+  settings.defaultDevice = 'npu:1'
+  settings.reconcileRuntimeDevice(env)
+  assert.deepEqual(settings.getRuntimeDeviceConfig(env), { device: 'npu', deviceIds: [1] })
+  // A domestic GPU behind torch's CUDA API keeps the cuda device and is named after its vendor.
+  const hygon = { torchAvailable: true, torchBackend: 'cuda', accelerators: [accelerator('cuda', [{ id: 0, name: 'K100' }], { vendor: 'hygon' })] }
+  assert.equal(settings.deviceOptions(hygon)[2].label, 'Hygon DCU 0: K100')
+  settings.reconcileRuntimeDevice(hygon)
   assert.equal(settings.defaultDevice, 'auto')
   settings.$dispose()
 })
@@ -250,14 +283,14 @@ test('runtime changes reconcile incompatible device preferences and retain compa
 test('a macOS MPS runtime offers MLX only when the MLX package is available', () => {
   setActivePinia(createPinia())
   const settings = useSettingsStore()
-  const env = { torchAvailable: true, torchBackend: 'cpu', mpsAvailable: true, mlxAvailable: false }
+  const env = { torchAvailable: true, torchBackend: 'cpu', mpsAvailable: true, mlxAvailable: false, accelerators: [MPS] }
   assert.equal(settings.deviceOptions(env).some(option => option.value === 'mlx'), false)
   assert.equal(settings.deviceOptions(env).some(option => option.value === 'mps'), true)
   settings.defaultDevice = 'mlx'
   assert.deepEqual(settings.getRuntimeDeviceConfig(env), { device: 'auto', deviceIds: [0] })
   settings.reconcileRuntimeDevice(env)
   assert.equal(settings.defaultDevice, 'auto')
-  const mlx = { ...env, mlxAvailable: true }
+  const mlx = { ...env, mlxAvailable: true, accelerators: [MLX, MPS] }
   assert.equal(settings.deviceOptions(mlx).some(option => option.value === 'mlx'), true)
   settings.defaultDevice = 'mlx'
   assert.deepEqual(settings.getRuntimeDeviceConfig(mlx), { device: 'mlx', deviceIds: [0] })
@@ -267,7 +300,7 @@ test('a macOS MPS runtime offers MLX only when the MLX package is available', ()
 test('the macOS MLX runtime still supports selecting CPU as an inference device', () => {
   setActivePinia(createPinia())
   const settings = useSettingsStore()
-  const env = { torchAvailable: true, torchBackend: 'cpu', mpsAvailable: true, mlxAvailable: true }
+  const env = { torchAvailable: true, torchBackend: 'cpu', mpsAvailable: true, mlxAvailable: true, accelerators: [MLX, MPS] }
   const devices = settings.deviceOptions(env).map(option => option.value)
   assert.ok(devices.includes('cpu'))
   assert.ok(devices.includes('mlx'))
@@ -1876,4 +1909,113 @@ test('runtime activation forwards an explicit physical selection and preserves o
   assert.deepEqual(calls[0].selectedDeviceIds, ['hip-pci:0000:04:00.0'])
   assert.deepEqual(calls[1].selectedDeviceIds, [])
   assert.equal(Object.hasOwn(calls[2], 'selectedDeviceIds'), false)
+})
+
+test('removing the active registered environment activates the only remaining installed one', async () => {
+  const calls = []
+  let removed = false
+  const app = appStore(async (command, args) => {
+    calls.push(command === 'activate_runtime' ? `${command}:${args.payload.backend}:${args.payload.onlyIfNoActive}` : command)
+    if (command === 'remove_external_runtime') {
+      removed = true
+      return { wasActive: true }
+    }
+    if (command === 'runtime_info') {
+      return removed
+        ? { platform: 'win32', ready: false, installedEnvironments: [{ backend: 'cpu', pythonPath: 'C:/envs/cpu/python.exe', health: 'ready' }] }
+        : { platform: 'win32', ready: true, installedBackend: 'external', installedEnvironments: [{ backend: 'external', pythonPath: '/opt/env/bin/python' }] }
+    }
+    if (command === 'activate_runtime') return true
+    if (command === 'get_env_info' || command === 'runtime_core_versions') return {}
+    throw new Error(`unexpected ${command}`)
+  })
+  await app.checkRuntimeInfo()
+  assert.equal(app.externalRuntimeActive, true)
+  await within(app.removeExternalRuntime(), 'removal')
+  assert.ok(calls.includes('activate_runtime:cpu:true'), calls.join(', '))
+})
+
+test('a registration reports success once the environment list includes it and cannot be cancelled while activating', async () => {
+  const info = deferred()
+  const calls = []
+  const app = appStore(async command => {
+    calls.push(command)
+    if (command === 'start_external_runtime_install' || command === 'cancel_runtime_install') return true
+    if (command === 'runtime_info') return info.promise
+    if (command === 'get_env_info' || command === 'runtime_core_versions') return {}
+    throw new Error(`unexpected ${command}`)
+  })
+  const taskId = await within(app.installExternalRuntime('/opt/env/bin/python', ''), 'install ACK')
+  app.handleRuntimeEvent({ type: 'external_runtime_stage', taskId, payload: { stage: 'activate' } })
+  assert.equal(await app.cancelExternalRuntimeInstall(), false)
+  app.handleRuntimeEvent({ type: 'external_runtime_installed', taskId, payload: {} })
+  await pause()
+  assert.equal(app.externalRuntimeStatus, 'running')
+  info.resolve({ platform: 'win32', ready: true, installedBackend: 'external', installedEnvironments: [{ backend: 'external', pythonPath: '/opt/env/bin/python' }] })
+  await pause()
+  await pause()
+  assert.equal(app.externalRuntimeStatus, 'success')
+  assert.equal(app.externalRuntime?.pythonPath, '/opt/env/bin/python')
+  assert.equal(calls.includes('cancel_runtime_install'), false)
+})
+
+test('a registration can be cancelled before activation and reports the cancellation', async () => {
+  const app = appStore(async command => {
+    if (command === 'start_external_runtime_install' || command === 'cancel_runtime_install') return true
+    if (command === 'runtime_info') return { platform: 'win32', ready: true }
+    if (command === 'get_env_info' || command === 'runtime_core_versions') return {}
+    throw new Error(`unexpected ${command}`)
+  })
+  const taskId = await within(app.installExternalRuntime('/opt/env/bin/python', ''), 'install ACK')
+  app.handleRuntimeEvent({ type: 'external_runtime_stage', taskId, payload: { stage: 'install' } })
+  assert.equal(await app.cancelExternalRuntimeInstall(), true)
+  assert.equal(app.externalRuntimeStatus, 'error')
+  assert.equal(app.externalRuntimeError?.code, 'TASK_CANCELLED')
+  await within(app.checkRuntimeInfo(), 'query after cancellation')
+})
+
+test('a late conflict acknowledgement preserves the terminal migration event', async () => {
+  for (const [event, status] of [['aborted', 'aborted'], ['failed', 'failed'], ['done', 'success']]) {
+    const reply = deferred()
+    installTauriInvoke((command, { payload }) => {
+      assert.equal(command, 'respond_model_dir_migration_conflict')
+      assert.equal(payload.resolution, 'abort')
+      return reply.promise
+    })
+    setActivePinia(createPinia())
+    const settings = useSettingsStore()
+    const taskId = 'migration'
+    await settings.handleWorkerEvent({ type: 'model_dir_migration_conflict', taskId })
+    const response = settings.resolveModelDirConflict('abort')
+    assert.equal(settings.modelDirMigrationState.resolvingConflict, true)
+
+    await settings.handleWorkerEvent({ type: `model_dir_migration_${event}`, taskId })
+    reply.resolve({ accepted: true })
+    await response
+
+    assert.equal(settings.modelDirMigrationState.status, status)
+    assert.equal(settings.isModelDirMigrating, false)
+  }
+})
+
+test('a rejected conflict response allows a retry until the migration advances', async () => {
+  const replies = [deferred(), deferred()]
+  let requests = 0
+  installTauriInvoke(() => replies[requests++].promise)
+  setActivePinia(createPinia())
+  const settings = useSettingsStore()
+  const taskId = 'migration'
+  await settings.handleWorkerEvent({ type: 'model_dir_migration_conflict', taskId })
+
+  const first = settings.resolveModelDirConflict('skip')
+  replies[0].reject(new Error('unavailable'))
+  await assert.rejects(first, /unavailable/)
+  assert.equal(settings.modelDirMigrationState.status, 'conflict')
+  assert.equal(settings.modelDirMigrationState.resolvingConflict, false)
+
+  const second = settings.resolveModelDirConflict('skip')
+  replies[1].resolve({ accepted: true })
+  await second
+  assert.equal(settings.modelDirMigrationState.status, 'running')
+  assert.equal(settings.modelDirMigrationState.resolvingConflict, false)
 })

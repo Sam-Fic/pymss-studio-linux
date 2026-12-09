@@ -202,11 +202,16 @@ pub fn read_app_store(app: &AppHandle, name: &str) -> AppResult<Value> {
     if name == "workflow-state" {
         return read_workflow_store_file(&path);
     }
-    if !path.is_file() {
-        return Ok(Value::Null);
-    }
-    let content = std::fs::read_to_string(path)?;
-    Ok(serde_json::from_str(&content)?)
+    Ok(read_optional_json_file(&path)?.unwrap_or(Value::Null))
+}
+
+fn read_optional_json_file(path: &Path) -> AppResult<Option<Value>> {
+    let content = match std::fs::read_to_string(path) {
+        Ok(content) => content,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    Ok(Some(serde_json::from_str(&content)?))
 }
 
 pub fn write_app_store(app: &AppHandle, name: &str, data: &Value) -> AppResult<()> {
@@ -244,11 +249,7 @@ fn save_plugin_tool_settings_file(path: &Path, plugin_name: &str, view_id: &str,
     }
     // Keep the read/merge/write under the same lock used for atomic JSON publication.
     let _guard = JSON_WRITE_LOCK.lock().unwrap_or_else(|error| error.into_inner());
-    let mut state = if path.is_file() {
-        serde_json::from_str::<Value>(&std::fs::read_to_string(path)?)?
-    } else {
-        serde_json::json!({})
-    };
+    let mut state = read_optional_json_file(path)?.unwrap_or_else(|| serde_json::json!({}));
     let object = state.as_object_mut().ok_or_else(|| AppError::Worker("Invalid plugin tool settings store".into()))?;
     object.insert(key, data.clone());
     write_json_file_locked(path, &state)
@@ -837,6 +838,27 @@ mod tests {
     use serde_json::json;
     use std::path::PathBuf;
     use std::sync::atomic::Ordering;
+
+    #[test]
+    fn optional_json_only_defaults_for_a_missing_file() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("settings.json");
+        assert_eq!(super::read_optional_json_file(&path).unwrap(), None);
+        assert!(super::read_optional_json_file(root.path()).is_err());
+        std::fs::write(&path, b"{invalid").unwrap();
+        assert!(super::save_plugin_tool_settings_file(&path, "plugin", "tool", &json!({})).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"{invalid");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saving_after_a_non_not_found_read_error_preserves_the_existing_entry() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("settings.json");
+        std::os::unix::fs::symlink("settings.json", &path).unwrap();
+        assert!(super::save_plugin_tool_settings_file(&path, "plugin", "tool", &json!({})).is_err());
+        assert_eq!(std::fs::read_link(&path).unwrap(), std::path::Path::new("settings.json"));
+    }
 
     fn path(name: &str) -> PathBuf {
         PathBuf::from(name)

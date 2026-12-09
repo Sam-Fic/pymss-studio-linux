@@ -25,6 +25,13 @@ from pip._vendor.packaging.specifiers import SpecifierSet
 from pip._vendor.packaging.utils import canonicalize_name
 from pip._vendor.packaging.version import Version
 
+from worker_runtime_external import (
+    EXTERNAL_BACKEND,
+    apply_environment,
+    external_runtime_allowed,
+    read_registration,
+    without_appimage_libraries,
+)
 from worker_runtime_lock import RuntimeLockBusy, runtime_lock
 from worker_runtime_trash import move_to_trash, start_purge, trash_root
 from worker_runtime_transactions import RocmTransaction, RuntimeRecoveryError, RuntimeSpaceError
@@ -229,6 +236,10 @@ def _resolve_runtime_state_from(file: Path) -> dict[str, Any] | None:
 def _read_runtime_state() -> dict[str, Any] | None:
     state = _resolve_runtime_state_from(ACTIVE_RUNTIME_FILE)
     if state and state.get("pythonPath"):
+        if str(state.get("backend") or "").strip().lower() == EXTERNAL_BACKEND:
+            if _external_registration(Path(str(state["pythonPath"]))):
+                state["source"] = EXTERNAL_BACKEND
+                return state
         supported = _supported_backend(str(state.get("backend") or ""))
         if supported:
             # Rust may persist the active interpreter using the Windows extended-path
@@ -582,7 +593,8 @@ def _vendor_from_pci_id(value: str) -> str | None:
     return _PCI_VENDORS.get(text[-4:]) if len(text) >= 4 else None
 
 
-def _windows_gpu_vendors() -> list[str]:
+def _windows_gpu_adapters() -> list[tuple[str, str]]:
+    """``(vendor, adapter name)`` of each display adapter with a known vendor."""
     import ctypes
     from ctypes import wintypes
 
@@ -600,7 +612,7 @@ def _windows_gpu_vendors() -> list[str]:
     enum_display_devices.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, ctypes.POINTER(DISPLAY_DEVICEW), wintypes.DWORD]
     enum_display_devices.restype = wintypes.BOOL
 
-    vendors: list[str] = []
+    adapters: list[tuple[str, str]] = []
     index = 0
     while index < 32:  # Bounded: mirroring drivers can otherwise enumerate indefinitely.
         device = DISPLAY_DEVICEW()
@@ -610,9 +622,14 @@ def _windows_gpu_vendors() -> list[str]:
         index += 1
         match = re.search(r"VEN_([0-9A-Fa-f]{4})", device.DeviceID or "")
         vendor = _vendor_from_pci_id(match.group(1)) if match else None
-        if vendor and vendor not in vendors:
-            vendors.append(vendor)
-    return vendors
+        # An adapter is listed once per output.
+        if vendor and (vendor, device.DeviceString) not in adapters:
+            adapters.append((vendor, device.DeviceString))
+    return adapters
+
+
+def _windows_gpu_vendors() -> list[str]:
+    return list(dict.fromkeys(vendor for vendor, _name in _windows_gpu_adapters()))
 
 
 LINUX_DRM_ROOT = Path("/sys/class/drm")
@@ -628,6 +645,64 @@ def _linux_gpu_vendors(drm_root: Path | None = None) -> list[str]:
         if vendor and vendor not in vendors:
             vendors.append(vendor)
     return vendors
+
+
+# Device names from the PCI ID database shipped with pciutils/hwdata, searched in this order.
+PCI_ID_DATABASES = (Path("/usr/share/hwdata/pci.ids"), Path("/usr/share/misc/pci.ids"), Path("/usr/share/pci.ids"))
+
+
+def _linux_intel_gpu_names(drm_root: Path | None = None, databases: tuple[Path, ...] = PCI_ID_DATABASES) -> list[str]:
+    """Product names of the Intel GPUs in sysfs, looked up in the PCI ID database."""
+    device_ids: set[str] = set()
+    for path in sorted((drm_root or LINUX_DRM_ROOT).glob("card*/device/vendor")):
+        try:
+            if _vendor_from_pci_id(path.read_text(encoding="utf-8")) == "intel":
+                device_ids.add(path.with_name("device").read_text(encoding="utf-8").strip().lower().removeprefix("0x"))
+        except OSError:
+            continue
+    database = next((candidate for candidate in databases if candidate.is_file()), None)
+    if not device_ids or database is None:
+        return []
+    names: list[str] = []
+    in_intel = False
+    with database.open(encoding="utf-8", errors="replace") as lines:
+        for line in lines:
+            if not line.strip() or line.startswith("#"):
+                continue
+            if not line[0].isspace():
+                if in_intel:
+                    break
+                in_intel = line.lower().startswith("8086 ")
+            elif in_intel and line.startswith("\t") and not line.startswith("\t\t"):
+                device_id, _, name = line.strip().partition(" ")
+                if device_id.lower() in device_ids:
+                    names.append(name.strip())
+    return names
+
+
+# PyTorch XPU is validated on Intel Arc graphics (A/B-Series cards and Core Ultra processors with
+# Arc graphics) and the Data Center GPU Max Series; Iris Xe and UHD graphics are not supported.
+_DISCRETE_XPU_GPU = re.compile(r"\bArc\b(?:\(TM\)|\u2122)?\s+(?:Pro\s+)?[AB]\d{2,3}[A-Z]?\b|Data Center GPU Max")
+_INTEGRATED_XPU_GPU = re.compile(r"\bArc\b")
+
+
+def _xpu_gpu_class(names: list[str]) -> str | None:
+    """``discrete`` or ``integrated`` when one of the Intel GPU ``names`` supports PyTorch XPU."""
+    if any(_DISCRETE_XPU_GPU.search(name) for name in names):
+        return "discrete"
+    return "integrated" if any(_INTEGRATED_XPU_GPU.search(name) for name in names) else None
+
+
+def _detect_xpu_gpu() -> str | None:
+    """Best-effort class of an XPU-capable Intel GPU, never raising. Unknown names yield None."""
+    try:
+        if sys.platform == "win32":
+            return _xpu_gpu_class([name for vendor, name in _windows_gpu_adapters() if vendor == "intel"])
+        if sys.platform.startswith("linux"):
+            return _xpu_gpu_class(_linux_intel_gpu_names())
+    except Exception:
+        return None
+    return None
 
 
 def _detect_gpu_vendors() -> list[str]:
@@ -696,7 +771,15 @@ def _env_size_targets(manifest: dict[str, Any]) -> dict[str, Path]:
     return targets
 
 
-def _probe_environment(overlay_path: Path | None = None, *, python_path: Path | None = None) -> dict[str, str]:
+def _probe_environment(
+    overlay_path: Path | None = None, *, python_path: Path | None = None, environment: dict[str, Any] | None = None,
+) -> dict[str, str]:
+    """Environment for a runtime subprocess.
+
+    ``environment`` is the variable delta of a registered environment's initialization script.
+    It is looked up for ``python_path`` when not given; an empty delta still marks a registered
+    interpreter, which must not load the libraries mounted for Studio itself.
+    """
     env = os.environ.copy()
     env.pop("PYTHONHOME", None)
     if sys.platform == "darwin" and python_path and _is_bundled_bootstrap_python(python_path):
@@ -731,10 +814,27 @@ def _probe_environment(overlay_path: Path | None = None, *, python_path: Path | 
             directories = resolve_rocm_native_paths(target_root, native)
             retained = [*directories["nativeToolDirs"], *directories["nativeLibraryDirs"], *retained]
     env["PATH"] = os.pathsep.join(dict.fromkeys(retained))
+    if environment is None and python_path is not None:
+        registration = _external_registration(python_path)
+        environment = registration["environment"] if registration else None
+    if environment is not None:
+        env = apply_environment(without_appimage_libraries(env), environment)
     return env
 
 
-def _verify_runtime_audio(python_path: Path, overlay_path: Path | None = None, *, core_api: bool = False) -> None:
+def _external_registration(python_path: Path) -> dict[str, Any] | None:
+    """The registration record when ``python_path`` is the registered external interpreter."""
+    if not external_runtime_allowed():
+        return None
+    registration = read_registration(RUNTIME_ENVS_DIR)
+    if registration and _same_path(registration["pythonPath"], _runtime_command_path(python_path)):
+        return registration
+    return None
+
+
+def _verify_runtime_audio(
+    python_path: Path, overlay_path: Path | None = None, *, core_api: bool = False, environment: dict[str, Any] | None = None,
+) -> None:
     """Exercise lazy imports and decoding before committing an installed environment."""
     completed = subprocess.run(
         [
@@ -747,7 +847,7 @@ def _verify_runtime_audio(python_path: Path, overlay_path: Path | None = None, *
         encoding="utf-8",
         errors="replace",
         timeout=60,
-        env={**_probe_environment(overlay_path, python_path=python_path), "PYTHONDONTWRITEBYTECODE": "1"},
+        env={**_probe_environment(overlay_path, python_path=python_path, environment=environment), "PYTHONDONTWRITEBYTECODE": "1"},
     )
     if completed.returncode:
         lines = completed.stderr.strip().splitlines()
@@ -760,6 +860,8 @@ def _probe_python_runtime(
     python_path: Path,
     extras: list[str] | None = None,
     overlay_path: Path | None = None,
+    *,
+    environment: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     extras = extras or []
     package_names = list(_manifest()["common"].keys()) + extras
@@ -830,7 +932,7 @@ print(chr(10) + %RESULT_MARKER% + json.dumps(result, ensure_ascii=False), flush=
         encoding="utf-8",
         errors="replace",
         stderr=subprocess.PIPE,
-        env=_probe_environment(overlay_path, python_path=python_path),
+        env=_probe_environment(overlay_path, python_path=python_path, environment=environment),
         timeout=60,
     )
     # SDK initialization can print warnings even when Torch imports correctly.
@@ -1054,7 +1156,33 @@ def _installed_envs(
                 "pymssGraphAvailable": effective_state.get("pymssGraphAvailable"),
             })
             seen_backends.add(backend)
+    external = _external_runtime_entry(manifest, active_state)
+    if external:
+        items.append(external)
     return items
+
+
+def _external_runtime_entry(manifest: dict[str, Any], active_state: dict[str, Any] | None) -> dict[str, Any] | None:
+    """The registered external environment, described from its last verified installation."""
+    registration = read_registration(RUNTIME_ENVS_DIR) if external_runtime_allowed() else None
+    if not registration:
+        return None
+    from worker_runtime_external import _public_registration, registration_path
+
+    python_path = Path(registration["pythonPath"])
+    log_path = registration_path(RUNTIME_ENVS_DIR).with_name("pymss-runtime-install.log")
+    entry = {
+        **_public_registration(registration),
+        **({"logPath": str(log_path)} if log_path.is_file() else {}),
+        **(active_state if active_state and _same_path(active_state.get("pythonPath"), python_path) else {}),
+        "backend": EXTERNAL_BACKEND,
+        "source": EXTERNAL_BACKEND,
+        "pythonPath": str(python_path),
+        "coreUpdateSupported": False,
+    }
+    available = python_path.is_file() and _overlay_path_from_state(registration) is not None
+    entry["health"] = _runtime_health(EXTERNAL_BACKEND, entry, manifest) if available else "broken"
+    return entry
 
 
 def _same_path(left: Any, right: Any) -> bool:
@@ -1956,7 +2084,8 @@ def _runtime_health(backend: str, state: dict[str, Any] | None, manifest: dict[s
         return "broken"
     expected_torch_backend = "cpu" if backend == "mlx" else backend
     recorded_torch_backend = str(state.get("torchBackend") or "")
-    if recorded_torch_backend and recorded_torch_backend != expected_torch_backend:
+    # A registered environment brings its own torch build, which may target any device.
+    if backend != EXTERNAL_BACKEND and recorded_torch_backend and recorded_torch_backend != expected_torch_backend:
         return "broken"
     if all(name in packages for name in required) and all(packages.get(name) is True for name in required):
         versions = state.get("packageVersions")
@@ -2107,6 +2236,8 @@ def _runtime_info_payload(payload: dict[str, Any], *, repair: bool = True) -> di
     activation_validation: dict[str, Any] = {"status": "notRun"}
     active_python = _runtime_command_path(Path(str(install_state.get("pythonPath")))) if install_state and install_state.get("pythonPath") else None
     active_overlay = _overlay_path_from_state(install_state)
+    # A registered environment's ROCm build is maintained by its owner, not by Studio's profiles.
+    external_active = str((install_state or {}).get("backend") or "") == EXTERNAL_BACKEND
     if active_python and active_python.is_file():
         try:
             probed = (
@@ -2156,7 +2287,7 @@ def _runtime_info_payload(payload: dict[str, Any], *, repair: bool = True) -> di
     gpu_check_python = active_python if active_python and active_python.is_file() else (
         Path(sys.executable) if not install_state and active_probe is not None else None
     )
-    if live_probe_error is None and torch_backend == "rocm" and gpu_check_python:
+    if live_probe_error is None and torch_backend == "rocm" and gpu_check_python and not external_active:
         try:
             selected = (install_state or {}).get("selectedDeviceIds")
             activation_validation = _verify_rocm_activation(gpu_check_python, (install_state or {}).get("installedTargets") or [], None,
@@ -2223,6 +2354,7 @@ def _runtime_info_payload(payload: dict[str, Any], *, repair: bool = True) -> di
         "logPath": str(install_state.get("logPath")) if install_state and install_state.get("logPath") else None,
         "installedEnvironments": environments,
         "gpuVendors": _detect_gpu_vendors(),
+        "xpuGpu": _detect_xpu_gpu(),
         "torchVersion": torch_version,
         "torchBackend": torch_backend,
         "acceleratorAvailable": accelerator_available,
@@ -2235,12 +2367,13 @@ def _runtime_info_payload(payload: dict[str, Any], *, repair: bool = True) -> di
         "liveProbeError": live_probe_error,
         # mlx is an optional extra: it must not drag readiness down when it was probed
         # speculatively (no backend requested). An explicit mlx backend still requires it below.
-        "ready": live_probe_error is None and all(v for k, v in packages.items() if k != "mlx" or backend == "mlx") and torch_backend != "missing" and not torch_backend.startswith("error:") and (torch_backend != "rocm" or activation_validation.get("status") == "passed") and (
+        "ready": live_probe_error is None and all(v for k, v in packages.items() if k != "mlx" or backend == "mlx") and torch_backend != "missing" and not torch_backend.startswith("error:") and (torch_backend != "rocm" or external_active or activation_validation.get("status") == "passed") and (
             not backend or backend == "cpu" and torch_backend == "cpu"
             or backend == "cuda" and torch_backend == "cuda" and accelerator_available
             or backend == "rocm" and torch_backend == "rocm" and accelerator_available
             or backend == "xpu" and torch_backend == "xpu" and accelerator_available
             or backend == "mlx" and packages.get("mlx", False)
+            or backend == EXTERNAL_BACKEND and external_active
         ),
     }
 
@@ -2311,6 +2444,9 @@ def cmd_runtime_env_sizes(payload: dict[str, Any], *, repair: bool = True) -> in
 @_serialized_runtime_command
 def cmd_activate_runtime(payload: dict[str, Any]) -> int:
     backend = str(payload.get("backend") or "").strip().lower()
+    if backend == EXTERNAL_BACKEND:
+        from worker_runtime_external import activate_external_runtime
+        return activate_external_runtime(payload)
     supported = _supported_backend(backend)
     if not supported:
         from worker_protocol import emit_error
@@ -2335,9 +2471,11 @@ def cmd_activate_runtime(payload: dict[str, Any]) -> int:
             if not state or not state.get("pythonPath"):
                 return False
             pointer_backend = str(state.get("backend") or "").strip().lower()
+            pointer_python = _runtime_command_path(Path(str(state["pythonPath"])))
+            if pointer_backend == EXTERNAL_BACKEND:
+                return _external_registration(pointer_python) is not None
             if not _supported_backend(pointer_backend):
                 return False
-            pointer_python = _runtime_command_path(Path(str(state["pythonPath"])))
             if not pointer_python.is_file():
                 return False
             if _is_bundled_bootstrap_python(pointer_python):

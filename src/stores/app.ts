@@ -4,7 +4,8 @@ import { defineStore } from 'pinia'
 import { computed, ref, watch } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
 import { createRuntimeQueryQueue, createRuntimeReadCache } from '@/utils/runtimeQueries'
-import { activeRuntimeEnvironment, rocmStableDeviceIds, supportsRuntimeCoreUpdate, supportsRuntimeManagement } from '@/utils/runtime'
+import { activeRuntimeEnvironment, rocmStableDeviceIds, runtimeToActivate, supportsRuntimeCoreUpdate, supportsRuntimeManagement } from '@/utils/runtime'
+import { acceleratorSummary, availableAccelerators } from '@/utils/accelerators'
 import { runtimeOperationError, type RuntimeOperationError } from '@/utils/runtimeErrors'
 import { isTauriRuntime } from '@/utils/appStore'
 import { registerWindowCloseGuard } from '@/utils/windowCloseGuards'
@@ -41,6 +42,7 @@ export type EnvInfo = {
   xpuDeviceCountError?: string | null
   xpuDeviceNamesError?: string | null
   mlxAvailable?: boolean
+  accelerators?: AcceleratorInfo[]
   avAvailable?: boolean
   librosaAvailable?: boolean
 }
@@ -159,6 +161,8 @@ export type RuntimeInfo = RuntimeProfileState & {
   installedEnvironments?: InstalledRuntime[]
   /** GPU vendors detected without torch ('nvidia' | 'amd' | 'intel'); empty when undetectable. */
   gpuVendors?: string[]
+  /** An Intel GPU validated for PyTorch XPU, classed by its product name; null when there is none or it is unknown. */
+  xpuGpu?: 'discrete' | 'integrated' | null
   statePath?: string
   logPath?: string
   torchVersion?: string | null
@@ -194,6 +198,31 @@ export type InstalledRuntime = RuntimeProfileState & {
   /** Whether the pymss graph API required by advanced workflows is importable. */
   pymssGraphAvailable?: boolean | null
   coreUpdateSupported?: boolean
+  /** Registered external environments only. */
+  initScript?: string | null
+  environmentVariables?: string[]
+  accelerators?: AcceleratorInfo[]
+  registeredAt?: string
+  updatedAt?: string
+}
+
+/** Result of checking a Python environment before it is registered. */
+export type ExternalRuntimeProbe = {
+  pythonPath: string
+  initScript?: string | null
+  pythonVersion?: string
+  torchVersion?: string | null
+  torchBackend?: string
+  torchError?: string | null
+  pipAvailable?: boolean
+  accelerators?: AcceleratorInfo[]
+  packageVersions?: Record<string, string | null>
+  environmentVariables?: string[]
+  initScriptOutput?: string | null
+  /** Unmet requirements: pythonVersion, torchMissing, torchError, torchVersion, pipMissing. */
+  issues: string[]
+  compatible: boolean
+  error?: { code: string; message: string; detail?: string | null }
 }
 
 export type RuntimeCoreVersions = {
@@ -218,6 +247,27 @@ export type XpuDeviceInfo = {
   id: number
   name: string
   totalMemoryBytes?: number
+}
+
+/** One device of an accelerator. The name or memory size can be missing when the driver does not report it. */
+export type AcceleratorDeviceInfo = {
+  id: number
+  name?: string
+  totalMemoryBytes?: number
+}
+
+/**
+ * An inference accelerator found in the active runtime. `backend` is the device kind Studio selects
+ * (`cuda`, `rocm`, `xpu`, `npu`, `musa`, `mlx`, ...); `vendor` names the hardware behind it, which
+ * differs from the backend when a vendor stack drives its GPUs through torch's CUDA API.
+ * MPS and MLX are not indexed and report no devices.
+ */
+export type AcceleratorInfo = {
+  backend: string
+  vendor: string
+  available: boolean
+  devices: AcceleratorDeviceInfo[]
+  error?: string
 }
 
 export type DiagnosticLevel = 'ok' | 'warn' | 'error'
@@ -285,6 +335,14 @@ export const useAppStore = defineStore('app', () => {
   const runtimeCoreUpdateStage = ref('')
   const corePlanWaiters = new Map<string, { resolve: (plan: RuntimeCorePlan) => void; reject: (error: Error) => void }>()
   let preparedRuntimeCorePlanId: string | null = null
+  const externalRuntimeTaskId = ref<string | null>(null)
+  const externalRuntimeStatus = ref<'idle' | 'running' | 'success' | 'error'>('idle')
+  const externalRuntimeStage = ref('')
+  const externalRuntimeMessage = ref('')
+  const externalRuntimeError = ref<RuntimeOperationError | null>(null)
+  const externalRuntimeRequest = ref<{ pythonPath: string; initScript: string } | null>(null)
+  const externalRuntimeProbes = ref(0)
+  const externalRuntimeProbing = computed(() => externalRuntimeProbes.value > 0)
   const runtimeEnvSizes = ref<Record<string, number>>({})
   const runtimeRollbackBytes = ref<number | null>(null)
   const runtimeEnvSizesLoading = ref(false)
@@ -299,6 +357,7 @@ export const useAppStore = defineStore('app', () => {
   const diagnostics = computed<DiagnosticItem[]>(() => {
     const env = envInfo.value
     if (!env) return []
+    const accelerator = availableAccelerators(env)[0]
     return [
       {
         key: 'python',
@@ -323,20 +382,10 @@ export const useAppStore = defineStore('app', () => {
       },
       {
         key: 'accelerator',
-        level: env.cudaAvailable || env.xpuAvailable || env.mpsAvailable || env.mlxAvailable ? 'ok' : 'warn',
+        level: accelerator ? 'ok' : 'warn',
         label: 'Accelerator',
-        value: env.cudaAvailable
-          ? `${env.torchBackend === 'rocm' ? 'ROCm' : 'CUDA'} (${env.cudaDeviceCount || 0})`
-          : env.xpuAvailable
-            ? `XPU (${env.xpuDeviceCount || 0})`
-            : env.mlxAvailable
-              ? 'MLX'
-              : env.mpsAvailable
-                ? 'MPS'
-                : 'CPU only',
-        detail: env.cudaAvailable || env.xpuAvailable || env.mpsAvailable || env.mlxAvailable
-          ? undefined
-          : 'No hardware accelerator detected. Separation still works, but can be slower.',
+        value: accelerator ? acceleratorSummary(accelerator) : 'CPU only',
+        detail: accelerator ? undefined : 'No hardware accelerator detected. Separation still works, but can be slower.',
       },
       {
         key: 'av',
@@ -713,6 +762,90 @@ export const useAppStore = defineStore('app', () => {
       : typeof navigator !== 'undefined' && /^win/i.test(navigator.platform)
   })
 
+  /** Registered environments are offered on Linux, and elsewhere in developer mode. */
+  const externalRuntimeSupported = computed(() => {
+    if (!isTauriRuntime()) return false
+    const platform = String(runtimeInfo.value?.platform || envInfo.value?.platform || '').toLowerCase()
+    return platform.startsWith('linux') || settings.developerMode
+  })
+  const externalRuntime = computed(() => runtimeInfo.value?.installedEnvironments?.find(entry => entry.backend === 'external'))
+  const externalRuntimeActive = computed(() => String(runtimeInfo.value?.installedBackend || '') === 'external')
+
+  async function probeExternalRuntime(pythonPath: string, initScript: string) {
+    // A check keeps running after its dialog moves on, and the runtime queue waits for it.
+    externalRuntimeProbes.value += 1
+    try {
+      return await runRuntimeQuery(() => invoke<ExternalRuntimeProbe>('probe_external_runtime', {
+        payload: { pythonPath, ...(initScript ? { initScript } : {}) },
+      }))
+    } finally {
+      externalRuntimeProbes.value -= 1
+    }
+  }
+
+  async function installExternalRuntime(pythonPath: string, initScript: string, mirror = 'auto', locale = '') {
+    const taskId = `external_runtime_${crypto.randomUUID()}`
+    externalRuntimeTaskId.value = taskId
+    externalRuntimeRequest.value = { pythonPath, initScript }
+    externalRuntimeStatus.value = 'running'
+    externalRuntimeStage.value = ''
+    externalRuntimeMessage.value = ''
+    externalRuntimeError.value = null
+    try {
+      await startRuntimeBackground('start_external_runtime_install', taskId, {
+        taskId, pythonPath, ...(initScript ? { initScript } : {}), mirror, locale, channel: settings.updateChannel,
+      }, 'external_runtime_installed')
+    } catch (error) {
+      if (externalRuntimeTaskId.value === taskId) {
+        externalRuntimeStatus.value = 'error'
+        externalRuntimeError.value = runtimeOperationError(error)
+        externalRuntimeTaskId.value = null
+      }
+      throw error
+    }
+    return taskId
+  }
+
+  async function cancelExternalRuntimeInstall() {
+    // Activation replaces the registration and the active pointer together and is not interrupted.
+    if (!externalRuntimeTaskId.value || externalRuntimeStage.value === 'activate') return false
+    return cancelRuntimeBackground('cancel_runtime_install', externalRuntimeTaskId.value)
+  }
+
+  function clearExternalRuntimeResult() {
+    if (externalRuntimeStatus.value === 'running') return
+    externalRuntimeStatus.value = 'idle'
+    externalRuntimeStage.value = ''
+    externalRuntimeMessage.value = ''
+    externalRuntimeError.value = null
+  }
+
+  async function refreshAfterExternalRuntimeChange() {
+    await Promise.allSettled([checkRuntimeInfo(), checkEnv(), refreshModelsAfterRuntimeChange()])
+  }
+
+  async function activateExternalRuntime() {
+    await mutateRuntime(() => invoke('activate_runtime', { payload: { backend: 'external' } }))
+    runtimeGpuProbeReport.value = null
+    await refreshAfterExternalRuntimeChange()
+  }
+
+  async function removeExternalRuntime() {
+    const wasActive = externalRuntimeActive.value
+    await mutateRuntime(() => invoke('remove_external_runtime'))
+    clearExternalRuntimeResult()
+    await refreshAfterExternalRuntimeChange()
+    // As at startup, a single installed environment takes over; several remain an explicit choice.
+    const candidate = wasActive && runtimeManagementSupported.value ? runtimeToActivate(runtimeInfo.value) : undefined
+    if (candidate?.backend && candidate.pythonPath) {
+      try {
+        await activateRuntime(candidate.backend as RuntimeBackend, { pythonPath: candidate.pythonPath }, { onlyIfNoActive: true })
+      } catch (error) {
+        studioLog.warn('Failed to activate the remaining runtime after removing a registered environment', error)
+      }
+    }
+  }
+
   function requireRuntimeManagement() {
     if (!runtimeManagementSupported.value) throw new Error('Runtime management is only available on Windows and Linux.')
   }
@@ -975,6 +1108,10 @@ export const useAppStore = defineStore('app', () => {
     }
     if (runtimeGpuProbeStatus.value === 'running') await cancelRuntimeGpuProbe()
     if (runtimeInstallStatus.value === 'installing') await cancelRuntimeInstall()
+    if (externalRuntimeStatus.value === 'running') {
+      if (externalRuntimeStage.value === 'activate') throw new Error('The environment is being activated. Wait for the operation to finish.')
+      await cancelExternalRuntimeInstall()
+    }
     if (runtimeCoreUpdateStatus.value === 'updating' || runtimeCoreUpdateStatus.value === 'preparing') {
       if (runtimeCoreUpdateStage.value === 'activate') throw new Error('The runtime is being activated. Wait for the operation to finish.')
       await cancelRuntimeCoreUpdate()
@@ -1027,6 +1164,37 @@ export const useAppStore = defineStore('app', () => {
         runtimeGpuProbeStatus.value = 'cancelled'
         runtimeGpuProbeTaskId.value = null
         runtimeGpuProbeStage.value = ''
+      }
+      return
+    }
+    if (externalRuntimeTaskId.value && taskId === externalRuntimeTaskId.value) {
+      if (event.type === 'external_runtime_installed') {
+        externalRuntimeTaskId.value = null
+        runtimeGpuProbeReport.value = null
+        runtimeCoreVersions.value = null
+        // Success is reported once the environment list includes the registration.
+        const runtime = checkRuntimeInfo()
+        void runtime.catch(() => {}).finally(() => {
+          if (externalRuntimeStatus.value !== 'running' || externalRuntimeTaskId.value) return
+          externalRuntimeStatus.value = 'success'
+          externalRuntimeStage.value = ''
+          externalRuntimeMessage.value = ''
+        })
+        void Promise.allSettled([runtime, checkEnv(), refreshModelsAfterRuntimeChange()]).then(() => loadRuntimeCoreVersions()).catch((error) => {
+          studioLog.warn('Failed to refresh runtime details after registering an environment', error)
+        })
+      } else if (event.type === 'external_runtime_stage') {
+        externalRuntimeStage.value = event.payload?.stage || ''
+        externalRuntimeMessage.value = ''
+      } else if (event.type === 'external_runtime_log') {
+        externalRuntimeMessage.value = event.payload?.message || ''
+      } else if (event.type === 'error' || event.type === 'task_cancelled') {
+        externalRuntimeStatus.value = 'error'
+        externalRuntimeError.value = runtimeOperationError(event.type === 'error'
+          ? event.payload
+          : { code: 'TASK_CANCELLED', message: 'Runtime operation cancelled' })
+        externalRuntimeTaskId.value = null
+        void checkRuntimeInfo().catch(() => {})
       }
       return
     }
@@ -1198,6 +1366,10 @@ export const useAppStore = defineStore('app', () => {
     runtimeCoreUpdateStage,
     prepareRuntimeCoreUpdate,
     discardRuntimeCorePlan,
+    externalRuntimeSupported, externalRuntime, externalRuntimeActive,
+    externalRuntimeTaskId, externalRuntimeStatus, externalRuntimeStage, externalRuntimeMessage, externalRuntimeError,
+    externalRuntimeRequest, externalRuntimeProbing, probeExternalRuntime, installExternalRuntime, cancelExternalRuntimeInstall,
+    activateExternalRuntime, removeExternalRuntime, clearExternalRuntimeResult,
     runtimeEnvSizes,
     runtimeRollbackBytes,
     runtimeEnvSizesLoading,

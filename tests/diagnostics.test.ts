@@ -4,7 +4,7 @@ import type { PluginDiagnosticSnapshot } from '../src/features/diagnostics/plugi
 import { buildDiagnosticChecks, isDiagnosticIssueEvent, summarizeDiagnosticChecks } from '../src/utils/diagnostics.ts'
 
 const ready = {
-  env: { pythonVersion: '3.12.10', pymssAvailable: true, torchAvailable: true, torchBackend: 'cpu', cudaAvailable: false, avAvailable: true, librosaAvailable: true, customModelsSupported: true },
+  env: { pythonVersion: '3.12.10', pymssAvailable: true, torchAvailable: true, torchBackend: 'cpu', cudaAvailable: false, accelerators: [], avAvailable: true, librosaAvailable: true, customModelsSupported: true },
   runtime: { ready: true, torchBackend: 'cpu', pymssGraphAvailable: true, packages: { audioread: true } },
   connection: 'connected' as const,
   isMac: false,
@@ -121,6 +121,11 @@ test('download log severity excludes normal messages and retains errors', () => 
   assert.equal(isDiagnosticIssueEvent({ type: 'download_log', payload: { level: 'error', message: 'Download failed' } }), true)
   assert.equal(isDiagnosticIssueEvent({ type: 'download_log', payload: { level: 'info', message: 'No error detected' } }), false)
   assert.equal(isDiagnosticIssueEvent({ type: 'download_log', payload: { level: 'debug', message: 'Retry state' } }), false)
+})
+
+test('external runtime installer warnings count as diagnostic issues', () => {
+  assert.equal(isDiagnosticIssueEvent({ type: 'external_runtime_log', payload: { level: 'warn', message: 'Dependency conflict' } }), true)
+  assert.equal(isDiagnosticIssueEvent({ type: 'external_runtime_log', payload: { level: 'info', message: 'Collecting packages' } }), false)
 })
 
 test('issue filtering preserves terminal error events and excludes normal progress', () => {
