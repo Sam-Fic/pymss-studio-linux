@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test, { describe, it } from 'node:test'
-import { createEditorAudioElement, createPreviewChunkReader, EditorTimelinePlayback, type TimelineAudioClip, type PreviewChunkReader } from '../src/utils/editorAudio.ts'
-import type { EditorSource } from '../src/types/editor.ts'
+import { createEditorAudioElement, createPreviewChunkReader, EditorTimelinePlayback, type TimelineAudioClip, type PreviewChunkReader } from '../src/features/editor/utils/editorAudio.ts'
+import type { EditorSource } from '../src/features/editor/types.ts'
 
 describe('editor audio element setup', () => {
   it('sets CORS before assigning the asset URL', () => {
@@ -45,7 +45,10 @@ describe('editor audio element setup', () => {
     })
 
     try {
-      const audio = createEditorAudioElement('asset://localhost/audio.wav')
+      const audio = createEditorAudioElement('asset://localhost/audio.wav', 0.75)
+      assert.equal(audio.preservesPitch, true)
+      assert.equal(audio.playbackRate, 0.75)
+      assert.equal(audio.defaultPlaybackRate, 0.75)
       assert.deepEqual(operations, ['crossOrigin', 'preload', 'loop', 'src'])
       assert.equal(audio.crossOrigin, 'anonymous')
       assert.equal(audio.preload, 'auto')

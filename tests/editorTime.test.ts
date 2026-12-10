@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
-import { extrapolateTransportPosition, formatTimecodeMs, parseTimecode } from '../src/utils/editorTime.ts'
+import { extrapolateTransportPosition, formatTimecodeMs, parseTimecode } from '../src/features/editor/utils/editorTime.ts'
 
 describe('native transport position', () => {
   const anchor = { position: 10, duration: 60, at: 1000 }
@@ -8,6 +8,11 @@ describe('native transport position', () => {
   it('advances by the time elapsed since the last report', () => {
     assert.equal(extrapolateTransportPosition(anchor, 1000, false), 10)
     assert.equal(extrapolateTransportPosition(anchor, 3500, false), 12.5)
+  })
+
+  it('tracks the source timeline at the reported tempo, including loop wrap', () => {
+    assert.equal(extrapolateTransportPosition({ ...anchor, rate: 0.5 }, 3000, false), 11)
+    assert.equal(extrapolateTransportPosition({ ...anchor, rate: 2 }, 27000, true), 2)
   })
 
   it('never moves before the reported position', () => {
