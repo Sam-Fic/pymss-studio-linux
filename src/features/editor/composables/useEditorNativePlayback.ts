@@ -3,8 +3,15 @@ import i18n from '@/i18n'
 import type { useEditorStore } from '../stores/editor'
 import { useEditorPlaybackStore } from '../stores/editorPlayback'
 import { hasEditorPlugins, pluginProjectSignature } from '../utils/editorPlugins'
-import { extrapolateTransportPosition, type TransportAnchor } from '../utils/editorTime'
-import { ensurePluginSession, PluginHostDialogPendingError, pluginHostCapabilities, pluginHostRequest, type PluginHostStatus } from '../utils/pluginHost'
+import { correctTransportAnchor, extrapolateTransportPosition, type TransportAnchor } from '../utils/editorTime'
+import { ensurePluginSession, preloadPluginSession, PluginHostDialogPendingError, pluginHostCapabilities, pluginHostRequest, type PluginHostStatus } from '../utils/pluginHost'
+
+// Level meters need a steady report while audio plays; a paused host is only observed.
+const PLAYING_POLL_MS = 33
+const PAUSED_POLL_MS = 100
+
+// A closing editor may still be releasing its plugins when the next one opens.
+let releaseTask: Promise<void> | null = null
 
 type PlaybackHandoff = {
   isCurrent: () => boolean
@@ -24,6 +31,10 @@ export function useEditorNativePlayback(
   const required = computed(() => hasPlugins.value || preferNativeTempo()
     || (playingProjectId.value !== null && playingProjectId.value === editor.session?.id
       && (playback.intent === 'play' || playback.status === 'pausing')))
+  const pendingLoads = ref(0)
+  const pendingPreloads = ref(0)
+  const preloadingPlugins = computed(() => pendingPreloads.value > 0)
+  const loadingPlugins = computed(() => hasPlugins.value && pendingLoads.value > 0)
   let activeProjectId: string | null = null
   let failedProjectId: string | null = null
   let generation = 0
@@ -34,7 +45,6 @@ export function useEditorNativePlayback(
   let timer: ReturnType<typeof setTimeout> | null = null
   let anchor: TransportAnchor | null = null
   let frame: number | null = null
-  let releaseTask: Promise<void> | null = null
 
   function clearPoll() {
     if (timer) clearTimeout(timer)
@@ -101,15 +111,43 @@ export function useEditorNativePlayback(
     return current()
   }
 
+  function releaseSession(project: NonNullable<typeof editor.session>, pauseFirst = false) {
+    const previous = releaseTask
+    const task = (async () => {
+      await previous
+      if (pauseFirst) await pluginHostRequest({ op: 'pause', projectId: project.id }).catch(() => undefined)
+      await editor.releasePluginSession(project).catch(() => undefined)
+    })()
+    releaseTask = task
+    void task.then(() => { if (releaseTask === task) releaseTask = null })
+  }
+
+  async function ensureSession(project: NonNullable<typeof editor.session>, current: () => boolean) {
+    pendingLoads.value += 1
+    try {
+      await releaseTask
+      if (current()) await ensurePluginSession(project)
+    } finally { pendingLoads.value -= 1 }
+  }
+
+  async function preloadSession() {
+    const project = editor.session
+    if (!project || !hasPlugins.value) return
+    pendingPreloads.value += 1
+    try {
+      await releaseTask
+      if (!disposed && editor.session === project) await preloadPluginSession(project)
+    } catch { /* Playback loads the plugins again and reports the failure. */ }
+    finally { pendingPreloads.value -= 1 }
+  }
+
   async function ensureLatestProject(project: NonNullable<typeof editor.session>, current: () => boolean) {
-    if (releaseTask) await releaseTask
-    if (!current()) return
     const canRetry = (signature: string) => current()
       && required.value && signature !== pluginProjectSignature(project)
     let signature: string
     do {
       signature = pluginProjectSignature(project)
-      try { await ensurePluginSession(project) }
+      try { await ensureSession(project, current) }
       catch (cause) {
         if (!canRetry(signature)) throw cause
       }
@@ -125,7 +163,6 @@ export function useEditorNativePlayback(
     failedProjectId = null
     playback.clearError()
     const recording = recordingOwnsPosition(projectId)
-    if (!recording && !preservePosition) playback.setCurrentTime(result.position)
     playback.setMasterLevel(result.masterLevel || [0, 0])
     playback.setTrackLevels(result.levels || {})
     const master = result.masterLevel || [0, 0]
@@ -135,9 +172,15 @@ export function useEditorNativePlayback(
     // The host reports from its UI thread, which a plugin window can block while it is dragged.
     // The playhead follows elapsed time between reports, and each report corrects it.
     if (result.playing && !recording && !preservePosition && playback.status === 'playing') {
-      anchor = { position: result.position, duration: result.duration, at: performance.now(), rate: result.playbackRate ?? 1 }
+      const now = performance.now()
+      anchor = correctTransportAnchor(anchor,
+        { position: result.position, duration: result.duration, at: now, rate: result.playbackRate ?? 1 }, playback.loop)
+      playback.setCurrentTime(anchor.position)
       if (frame === null && typeof requestAnimationFrame === 'function') frame = requestAnimationFrame(advanceFrame)
-    } else stopFrame()
+    } else {
+      stopFrame()
+      if (!recording && !preservePosition) playback.setCurrentTime(result.position)
+    }
     followPlayhead()
   }
 
@@ -160,7 +203,7 @@ export function useEditorNativePlayback(
         polling = false
         if (pollingEnabled && playback.status !== 'error') schedulePoll()
       }
-    }, 100)
+    }, playback.status === 'playing' ? PLAYING_POLL_MS : PAUSED_POLL_MS)
   }
 
   async function play(position = playback.currentTime, handoff?: PlaybackHandoff) {
@@ -297,7 +340,7 @@ export function useEditorNativePlayback(
     const id = playback.requestId
     const current = () => !disposed && update === mixGeneration && serial === generation && editor.session === project && playback.requestId === id
     try {
-      await ensurePluginSession(project)
+      await ensureSession(project, current)
       if (!current()) return
       const recovering = failedProjectId === project.id
       if (recovering) activeProjectId = project.id
@@ -335,10 +378,10 @@ export function useEditorNativePlayback(
     playingProjectId.value = null
     activeProjectId = null
     failedProjectId = null
-    if (oldProject) void (async () => {
-      await editor.releasePluginSession(oldProject).catch(() => undefined)
-    })()
+    if (oldProject) releaseSession(oldProject)
   })
+  // Opening a project can still save it, and that save would wait for the plugins.
+  watch(() => editor.loading ? null : editor.session?.id, id => { if (id) void preloadSession() }, { immediate: true })
   watch([required, hasPlugins], ([needed, plugins], [wasNeeded, hadPlugins]) => {
     if (!plugins && hadPlugins && failedProjectId === editor.session?.id && playback.status === 'error') {
       playback.finishPause(playback.requestId)
@@ -351,11 +394,7 @@ export function useEditorNativePlayback(
       activeProjectId = null
       failedProjectId = null
       const project = editor.session
-      if (project) {
-        const task = editor.releasePluginSession(project).catch(() => undefined)
-        releaseTask = task
-        void task.then(() => { if (releaseTask === task) releaseTask = null })
-      }
+      if (project) releaseSession(project)
     }
   })
   onBeforeUnmount(() => {
@@ -363,12 +402,9 @@ export function useEditorNativePlayback(
     generation += 1
     stopPoll()
     const project = editor.session
+    if (project) releaseSession(project, activeProjectId !== null)
     activeProjectId = null
-    if (project) void (async () => {
-      await pluginHostRequest({ op: 'pause', projectId: project.id }).catch(() => undefined)
-      await editor.releasePluginSession(project).catch(() => undefined)
-    })()
   })
 
-  return { required, play, pause, seek }
+  return { required, loadingPlugins, preloadingPlugins, play, pause, seek }
 }

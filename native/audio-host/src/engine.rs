@@ -3,7 +3,6 @@ use crate::graph::{
     prepare_plugin_update, same_plugin_instance,
 };
 use crate::output::{self, Clock, Frame, Output};
-use crate::preview_tempo::PreviewTempo;
 use crate::timeline::{PreparedMixUpdate, SessionSpec, monitor_mask, prepare_mix_update, same_sources};
 use base64::Engine;
 use crossbeam_channel::{Receiver, Sender, bounded};
@@ -182,9 +181,24 @@ pub(crate) enum Event {
     Render(Result<Value, String>),
 }
 
+/// Highest level rendered since the last report. Reports are less frequent than
+/// audio blocks, so keeping only the latest block would miss most short peaks.
+#[derive(Default)]
 struct Meter {
     left: AtomicU32,
     right: AtomicU32,
+}
+
+impl Meter {
+    /// Non-negative floats keep their order when compared as bits.
+    fn record(&self, level: [f32; 2]) {
+        self.left.fetch_max(level[0].to_bits(), Ordering::Relaxed);
+        self.right.fetch_max(level[1].to_bits(), Ordering::Relaxed);
+    }
+
+    fn take(&self) -> [f32; 2] {
+        [&self.left, &self.right].map(|level| f32::from_bits(level.swap(0, Ordering::Relaxed)))
+    }
 }
 
 #[derive(Default)]
@@ -304,17 +318,11 @@ impl Session {
         let meters: Arc<Vec<Meter>> = Arc::new(
             spec.tracks
                 .iter()
-                .map(|_| Meter {
-                    left: AtomicU32::new(0),
-                    right: AtomicU32::new(0),
-                })
+                .map(|_| Meter::default())
                 .collect(),
         );
         let cancel = Arc::new(AtomicBool::new(false));
-        let master_meter = Arc::new(Meter {
-            left: AtomicU32::new(0),
-            right: AtomicU32::new(0),
-        });
+        let master_meter = Arc::new(Meter::default());
         let (tx, rx) = bounded(256);
         let (events_tx, events) = bounded(32);
         let (producer, consumer) = output::audio_ring();
@@ -378,21 +386,13 @@ impl Session {
             .tracks
             .iter()
             .zip(self.meters.iter())
-            .map(|(t, m)| {
-                (
-                    t.id.clone(),
-                    json!([
-                        f32::from_bits(m.left.load(Ordering::Relaxed)),
-                        f32::from_bits(m.right.load(Ordering::Relaxed))
-                    ]),
-                )
-            })
+            .map(|(t, m)| (t.id.clone(), json!(m.take())))
             .collect();
         json!({ "projectId": self.spec.id, "sessionId": self.session_id, "stateRevision": self.state_revision,
             "openEditors": self.open_editors(), "unavailablePlugins": self.unavailable_plugins, "position": self.clock.position() as f64 / f64::from(self.sample_rate),
             "duration": self.spec.duration(), "sampleRate": self.sample_rate, "offline": self.offline,
             "playing": self.playback_intent(), "recovering": self.clock.recovering.load(Ordering::Acquire), "levels": levels,
-            "masterLevel": [f32::from_bits(self.master_meter.left.load(Ordering::Relaxed)), f32::from_bits(self.master_meter.right.load(Ordering::Relaxed))],
+            "masterLevel": self.master_meter.take(),
             "loop": self.looping, "playbackRate": self.playback_rate, "suppressedTrackIds": self.suppressed_track_ids,
             "underruns": self.clock.underruns.load(Ordering::Relaxed), "error": self.error })
     }
@@ -1164,19 +1164,19 @@ fn process(
     let mut active = false;
     let mut suspended: Option<Arc<AtomicBool>> = None;
     let mut looping = false;
+    let mut playback_rate = 1.0;
     let mut generation = 0;
     let mut graph_revision = 0_u64;
     let mut input = 0;
     let mut position = 0;
-    let mut tempo: Option<PreviewTempo> = None;
     let mut warmup = graph.latency;
     let mut waiting = Instant::now();
     while !cancel.load(Ordering::Acquire) {
         for command in commands.try_iter() {
             match command {
                 Control::Play(frame, repeat, epoch, rate) => {
-                    tempo = (rate != 1.0).then(|| PreviewTempo::new(graph.sample_rate, rate, frame));
-                    graph.reset();
+                    playback_rate = rate;
+                    graph.start(frame, rate);
                     input = frame;
                     position = frame;
                     generation = epoch;
@@ -1187,10 +1187,7 @@ fn process(
                 }
                 Control::Pause => active = false,
                 Control::Seek(frame, epoch) => {
-                    if let Some(tempo) = &mut tempo {
-                        tempo.reset(frame);
-                    }
-                    graph.reset();
+                    graph.start(frame, playback_rate);
                     input = frame;
                     position = frame;
                     generation = epoch;
@@ -1243,8 +1240,7 @@ fn process(
                     if result.is_ok() {
                         for (meter, suppressed) in meters.iter().zip(graph.monitor_mask()) {
                             if *suppressed {
-                                meter.left.store(0, Ordering::Relaxed);
-                                meter.right.store(0, Ordering::Relaxed);
+                                meter.take();
                             }
                         }
                     }
@@ -1284,39 +1280,17 @@ fn process(
             continue;
         }
         let end = graph
-            .duration
+            .playback_end()
             .saturating_add(if looping { 0 } else { graph.tail });
-        let segment_done = if let Some(tempo) = &mut tempo {
-            let done = tempo.drain(&mut output, end, graph.duration, generation, looping);
-            if output.slots() <= 4096 - 1024 || done {
-                clock.prefilled(generation);
-            }
-            if !done && output.slots() < BLOCK {
-                continue;
-            }
-            if !done && position >= end {
-                tempo.pad_end();
-                continue;
-            }
-            done
-        } else {
-            position >= end
-        };
-        if segment_done {
+        if position >= end {
             if looping && graph.duration > 0 {
-                graph.reset();
+                graph.start(0, playback_rate);
                 input = 0;
                 position = 0;
-                if let Some(tempo) = &mut tempo {
-                    tempo.reset(0);
-                }
                 warmup = graph.latency;
             } else {
                 active = false;
-                // The device callback commits the last audible stretched frame.
-                if !tempo.as_ref().is_some_and(|t| t.last_frame_queued) {
-                    clock.finish(generation);
-                }
+                clock.finish(generation);
                 continue;
             }
         }
@@ -1353,47 +1327,31 @@ fn process(
         waiting = Instant::now();
         let skip = warmup.min(frames);
         warmup -= skip;
-        if let Some(tempo) = &mut tempo {
-            tempo.push(&graph.mix[0][skip..frames], &graph.mix[1][skip..frames]);
-            position += (frames - skip) as u64;
-        } else {
-            for i in skip..frames {
-                position += 1;
-                let last = !looping && position >= end;
-                let _ = output.push(Frame {
-                    samples: [graph.mix[0][i], graph.mix[1][i]],
-                    position: position.min(graph.duration),
-                    generation,
-                    last,
-                });
-            }
-            if warmup == 0 && (output.slots() <= 4096 - 1024 || (!looping && position >= end)) {
-                clock.prefilled(generation);
-            }
+        for i in skip..frames {
+            position += 1;
+            let last = !looping && position >= end;
+            let _ = output.push(Frame {
+                samples: [graph.mix[0][i], graph.mix[1][i]],
+                position: graph.timeline_position(position).min(graph.duration),
+                generation,
+                last,
+            });
+        }
+        if warmup == 0 && (output.slots() <= 4096 - 1024 || (!looping && position >= end)) {
+            clock.prefilled(generation);
         }
         for (meter, level) in meters.iter().zip(&graph.levels) {
-            meter.left.store(level[0].to_bits(), Ordering::Relaxed);
-            meter.right.store(level[1].to_bits(), Ordering::Relaxed);
+            meter.record(*level);
         }
-        master_meter.left.store(
-            graph.mix[0][..frames]
+        master_meter.record([0, 1].map(|channel| {
+            graph.mix[channel][..frames]
                 .iter()
                 .map(|v| v.abs())
                 .fold(0.0f32, f32::max)
-                .to_bits(),
-            Ordering::Relaxed,
-        );
-        master_meter.right.store(
-            graph.mix[1][..frames]
-                .iter()
-                .map(|v| v.abs())
-                .fold(0.0f32, f32::max)
-                .to_bits(),
-            Ordering::Relaxed,
-        );
+        }));
         input += frames as u64;
         // The callback owns completion; queued final frames must remain audible.
-        if tempo.is_none() && !looping && position >= end {
+        if !looping && position >= end {
             active = false;
         }
     }
@@ -1403,6 +1361,16 @@ fn process(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn meters_keep_the_highest_level_until_it_is_reported() {
+        let meter = Meter::default();
+        for level in [[0.1, 0.0], [0.9, 0.2], [0.3, 1.5], [0.0, 0.0]] {
+            meter.record(level);
+        }
+        assert_eq!(meter.take(), [0.9, 1.5]);
+        assert_eq!(meter.take(), [0.0, 0.0]);
+    }
 
     #[test]
     fn variable_tempo_wraps_and_seeks_on_the_source_clock() {

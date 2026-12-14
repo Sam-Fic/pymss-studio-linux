@@ -125,6 +125,7 @@ type LoadedWaveformPeaks = {
 
 type ExportResult = {
   path: string
+  paths: string[]
   duration: number
   sampleRate: number
   channels: number
@@ -592,7 +593,7 @@ export const useEditorStore = defineStore('editor', () => {
   const selectedClipId = ref<string | null>(null)
   const clipClipboard = ref<EditorClip | null>(null)
   const pixelsPerSecond = ref(96)
-  const exportFormat = ref<EditorExportFormat>('wav')
+  const exportFormats = ref<EditorExportFormat[]>(['wav'])
   const projectSummaries = ref<EditorProjectSummary[]>([])
 
   const undoStack = ref<HistorySnapshot[]>([])
@@ -908,8 +909,8 @@ export const useEditorStore = defineStore('editor', () => {
     if (await unloadPendingPluginLoad(project.id)) return
     const host = currentPluginSession()
     if (host?.project.id !== project.id) return
-    // A tempo-only preview has no plugin state to capture or persist.
-    if (!hasEditorPlugins(project) && !host.dirty && !host.error) {
+    // A tempo-only preview or an unused preload has no plugin state to capture or persist.
+    if ((!hasEditorPlugins(project) || host.preloaded) && !host.dirty && !host.error) {
       await drainPendingSaves()
       await unloadPluginSession(project.id)
       return
@@ -2272,9 +2273,9 @@ export const useEditorStore = defineStore('editor', () => {
       throw new Error(String(i18n.global.t('editor.assetOfflineBlocked')))
     }
     const normalized = typeof options === 'string'
-      ? { format: options, audioParams: undefined }
+      ? { formats: [options], audioParams: undefined }
       : (options || {})
-    const fmt = normalized.format || exportFormat.value
+    const formats = normalized.formats || exportFormats.value
     const taskId = `editor_export_${Date.now().toString(36)}_${++exportRequestSequence}_${Math.random().toString(36).slice(2, 8)}`
     let snapshot = JSON.parse(JSON.stringify(exportProject)) as EditorSession
     const renderController = new AbortController()
@@ -2332,7 +2333,7 @@ export const useEditorStore = defineStore('editor', () => {
       exportStartPromise = invoke<{ taskId: string; started: boolean }>('start_editor_mix_export', {
         payload: {
           taskId,
-          format: fmt,
+          formats,
           exportDir: normalized.exportDir,
           fileName: normalized.fileName,
           audioParams: normalized.audioParams || {},
@@ -2488,7 +2489,7 @@ export const useEditorStore = defineStore('editor', () => {
     projectSummaries,
     selectedTrackId,
     selectedClipId,
-    exportFormat,
+    exportFormats,
     selectedTrack,
     selectedClip,
     selectedSource,
