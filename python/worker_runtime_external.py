@@ -14,10 +14,14 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
+from collections.abc import Iterator
+from itertools import islice
 from pathlib import Path
 from typing import Any
 
@@ -49,8 +53,6 @@ _CAPTURE_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 _INIT_TIMEOUT_SECONDS = 60
 # Together with the first pass and the interpreter probe this stays within the caller's time limit.
 _CLEAN_INIT_TIMEOUT_SECONDS = 20
-# Vendor extensions initialise their driver on import, which can take well over a minute.
-_PROBE_TIMEOUT_SECONDS = 180
 _OUTPUT_LIMIT = 2000
 
 
@@ -62,8 +64,8 @@ class ExternalRuntimeError(RuntimeError):
 
 
 def external_runtime_allowed() -> bool:
-    """Linux supports registered environments; other platforms only in developer mode."""
-    return sys.platform.startswith("linux") or os.environ.get("PYMSS_STUDIO_ALLOW_DEBUG_RUNTIME_OVERRIDE") == "1"
+    """Registration does not grant permission to use an unregistered debug interpreter."""
+    return sys.platform == "win32" or sys.platform.startswith("linux") or os.environ.get("PYMSS_STUDIO_ALLOW_DEBUG_RUNTIME_OVERRIDE") == "1"
 
 
 def init_scripts_supported() -> bool:
@@ -286,6 +288,8 @@ def _candidate_python(value: Any) -> Path:
         raise ExternalRuntimeError("EXTERNAL_RUNTIME_PYTHON_INVALID", "The interpreter path must be absolute.")
     if not path.is_file():
         raise ExternalRuntimeError("EXTERNAL_RUNTIME_PYTHON_NOT_FOUND", f"Python interpreter not found: {path}")
+    if sys.platform == "win32" and not re.fullmatch(r"python(?:3(?:\.[0-9]+)?)?\.exe", path.name, re.IGNORECASE):
+        raise ExternalRuntimeError("EXTERNAL_RUNTIME_PYTHON_EXE_REQUIRED", "Select python.exe, python3.exe or a versioned Python 3 interpreter.")
     if not os.access(path, os.X_OK):
         raise ExternalRuntimeError("EXTERNAL_RUNTIME_PYTHON_NOT_EXECUTABLE", f"The file is not executable: {path}")
     bootstrap = _bootstrap()
@@ -295,6 +299,146 @@ def _candidate_python(value: Any) -> Path:
     # Resolve directory aliases but keep the executable name: a venv interpreter is usually a
     # symlink to its base interpreter, and resolving it would leave the environment.
     return bootstrap._runtime_command_path(path.parent.resolve() / path.name)
+
+
+def _registered_windows_pythons() -> Iterator[Path]:
+    import winreg
+
+    for hive in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+        try:
+            with winreg.OpenKey(hive, r"Software\Python\PythonCore") as versions:
+                for index in range(min(winreg.QueryInfoKey(versions)[0], 128)):
+                    try:
+                        tag = winreg.EnumKey(versions, index)
+                        with winreg.OpenKey(versions, tag + r"\InstallPath") as key:
+                            try:
+                                yield Path(winreg.QueryValueEx(key, "ExecutablePath")[0])
+                            except FileNotFoundError:
+                                yield Path(winreg.QueryValueEx(key, "")[0]) / "python.exe"
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+
+
+def _windows_python_paths(home: Path) -> Iterator[Path]:
+    """Only inspect explicit locations and direct children of environment collections."""
+    for entry in islice(_path_entries(os.environ.get("PATH")), 256):
+        yield Path(entry.strip('"')) / "python.exe"
+    yield from _registered_windows_pythons()
+    for parent in (home, Path.cwd()):
+        for name in (".venv", "venv"):
+            yield parent / name / "Scripts" / "python.exe"
+    try:
+        with (home / ".conda" / "environments.txt").open(encoding="utf-8-sig", errors="replace") as entries:
+            for line in islice(entries, 256):
+                if line.strip():
+                    yield Path(line.strip()) / "python.exe"
+    except OSError:
+        pass
+
+    local = Path(os.environ.get("LOCALAPPDATA") or home / "AppData" / "Local")
+    roaming = Path(os.environ.get("APPDATA") or home / "AppData" / "Roaming")
+    collections = [
+        local / "Programs" / "Python",
+        Path(os.environ.get("UV_PYTHON_INSTALL_DIR") or roaming / "uv" / "python"),
+        Path(os.environ.get("WORKON_HOME") or home / ".virtualenvs"),
+        home / ".conda" / "envs",
+    ]
+    for parent in (home, Path(os.environ.get("ProgramData") or "C:/ProgramData")):
+        for name in ("miniconda3", "anaconda3", "miniforge3"):
+            yield parent / name / "python.exe"
+            collections.append(parent / name / "envs")
+    for directory in collections:
+        if not directory.is_absolute() or directory.drive.startswith("\\"):
+            continue
+        try:
+            for child in islice(directory.iterdir(), 128):
+                yield child / "python.exe"
+                yield child / "Scripts" / "python.exe"
+        except OSError:
+            continue
+
+
+def _windows_candidate_info(python: Path) -> dict[str, Any] | None:
+    """Read local metadata only. Importing torch is reserved for the explicit probe."""
+    root = python.parent
+    kind = "Python"
+    version = ""
+    if root.name.lower() == "scripts" and (root.parent / "pyvenv.cfg").is_file():
+        root = root.parent
+        kind = "venv"
+        with (root / "pyvenv.cfg").open(encoding="utf-8", errors="replace") as stream:
+            for line in islice(stream, 32):
+                key, _, value = line.partition("=")
+                if key.strip() == "uv":
+                    kind = "uv"
+                if key.strip() in {"version_info", "version"}:
+                    version = value.strip()
+    else:
+        if (root / "conda-meta").is_dir():
+            kind = "Conda"
+        elif root.name.startswith("cpython-"):
+            kind = "uv"
+        for dll in root.glob("python3*.dll"):
+            match = re.fullmatch(r"python3([0-9]+)t?\.dll", dll.name, re.IGNORECASE)
+            if match:
+                version = f"3.{match[1]}"
+                break
+    # A PATH shim can be named python.exe without belonging to a Python installation.
+    if kind == "Python" and not version and not (root / "Lib").is_dir():
+        return None
+    if version and _version_tuple(version) < MINIMUM_PYTHON:
+        return None
+    return {
+        "pythonPath": str(python),
+        "name": root.parent.name if root.name in {".venv", "venv"} else root.name,
+        "kind": kind,
+        "version": version,
+        "hasTorch": (root / "Lib" / "site-packages" / "torch" / "__init__.py").is_file(),
+    }
+
+
+def _windows_interpreters(path: Path) -> Iterator[Path]:
+    """Prefer python.exe and avoid listing PATH shims as standalone environments."""
+    try:
+        if path.name.lower() != "python.exe" or path.is_file():
+            yield path
+            return
+        root = path.parent
+        if not (root / "Lib").is_dir() and not (root.parent / "pyvenv.cfg").is_file():
+            return
+        alias = path.with_name("python3.exe")
+        if alias.is_file():
+            yield alias
+            return
+        yield from islice(root.glob("python3.*.exe"), 32)
+    except OSError:
+        return
+
+
+def _discover_windows_runtimes() -> list[dict[str, Any]]:
+    candidates = {}
+    for path in dict.fromkeys(_windows_python_paths(Path.home())):
+        if not path.is_absolute() or path.drive.startswith("\\") or path.parent.name.lower() == "windowsapps":
+            continue
+        for executable in _windows_interpreters(path):
+            try:
+                python = _candidate_python(str(executable))
+                if python not in candidates:
+                    info = _windows_candidate_info(python)
+                    if info:
+                        candidates[python] = info
+            except (ExternalRuntimeError, OSError):
+                continue
+    return sorted(candidates.values(), key=lambda item: (not item["hasTorch"], item["pythonPath"].casefold()))
+
+
+def cmd_discover_external_runtimes() -> int:
+    from worker_protocol import emit
+
+    emit("external_runtime_candidates", {"candidates": _discover_windows_runtimes() if sys.platform == "win32" else []})
+    return 0
 
 
 def _init_script(value: Any) -> Path | None:
@@ -340,7 +484,8 @@ def _issues(probe: dict[str, Any]) -> list[str]:
     return issues
 
 
-def _run_probe(python_path: Path, environment: dict[str, Any], overlay: Path | None = None) -> dict[str, Any]:
+def _run_probe(python_path: Path, environment: dict[str, Any], overlay: Path | None = None,
+               *, verifying: bool = False) -> dict[str, Any]:
     bootstrap = _bootstrap()
     from worker_runtime_profiles import BASE_ACCELERATOR_PACKAGES, BASE_ACCELERATOR_PREFIXES
 
@@ -350,15 +495,18 @@ def _run_probe(python_path: Path, environment: dict[str, Any], overlay: Path | N
         "acceleratorNames": list(BASE_ACCELERATOR_PACKAGES),
         "acceleratorPrefixes": list(BASE_ACCELERATOR_PREFIXES),
     }
+    if sys.platform == "win32" and overlay is not None:
+        request["overlayPath"] = str(overlay)
     try:
         completed = subprocess.run(
             [str(python_path), str(Path(__file__).with_name("runtime_external_probe.py")), json.dumps(request)],
-            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=_PROBE_TIMEOUT_SECONDS,
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=bootstrap.RUNTIME_PROBE_TIMEOUT_SECONDS,
             env=bootstrap._probe_environment(overlay, python_path=python_path, environment=environment),
         )
     except subprocess.TimeoutExpired as error:
         raise ExternalRuntimeError(
-            "EXTERNAL_RUNTIME_PROBE_TIMEOUT", "The environment did not respond within 180 seconds.",
+            "EXTERNAL_RUNTIME_VERIFY_TIMEOUT" if verifying else "EXTERNAL_RUNTIME_PROBE_TIMEOUT",
+            f"Device detection timed out after {error.timeout} seconds.",
         ) from error
     except OSError as error:
         raise ExternalRuntimeError("EXTERNAL_RUNTIME_PYTHON_NOT_EXECUTABLE", f"The interpreter could not be started: {error}") from error
@@ -369,9 +517,28 @@ def _run_probe(python_path: Path, environment: dict[str, Any], overlay: Path | N
             (completed.stderr or "").strip()[-_OUTPUT_LIMIT:] or None,
         )
     result = json.loads(responses[0])
+    if isinstance(result, dict) and result.get("error") == "EXTERNAL_RUNTIME_ISOLATED":
+        raise ExternalRuntimeError("EXTERNAL_RUNTIME_ISOLATED", "The interpreter ignores Studio's dependency search path.")
     if not isinstance(result, dict) or not isinstance(result.get("packageVersions"), dict):
         raise ExternalRuntimeError("EXTERNAL_RUNTIME_PROBE_FAILED", "The interpreter returned an incomplete description.")
+    if sys.platform == "win32" and not bootstrap._same_path(python_path, result.get("executable")):
+        raise ExternalRuntimeError(
+            "EXTERNAL_RUNTIME_REDIRECTED", "The selected program started a different Python interpreter.",
+            result.get("executable"),
+        )
     return result
+
+
+def _windows_environment(python_path: Path) -> dict[str, dict[str, str]]:
+    """Use the same search path for the initial probe, pip, Studio workers and the CLI."""
+    root = python_path.parent
+    if (root / "conda-meta").is_dir():
+        paths = [root, root / "Library" / "bin", root / "Scripts"]
+        return {
+            "set": {"CONDA_PREFIX": str(root)},
+            "prepend": {"PATH": os.pathsep.join(str(path) for path in paths if path.is_dir())},
+        }
+    return {"prepend": {"PATH": str(root)}}
 
 
 def _inspect(python_path: Path, init_script: Path | None) -> tuple[dict[str, Any], dict[str, Any], str]:
@@ -380,6 +547,11 @@ def _inspect(python_path: Path, init_script: Path | None) -> tuple[dict[str, Any
     output = ""
     if init_script is not None:
         environment, output = capture_environment(init_script, _bootstrap()._probe_environment(environment={}))
+    elif sys.platform == "win32":
+        environment = _windows_environment(python_path)
+        # Check the same PYTHONPATH mechanism as the final overlay without installing anything.
+        with tempfile.TemporaryDirectory(prefix="pymss-probe-") as directory:
+            return environment, _run_probe(python_path, environment, Path(directory)), output
     return environment, _run_probe(python_path, environment), output
 
 
@@ -408,7 +580,7 @@ def cmd_probe_external_runtime(payload: dict[str, Any]) -> int:
     from worker_protocol import emit, emit_error
 
     if not external_runtime_allowed():
-        return emit_error("EXTERNAL_RUNTIME_UNSUPPORTED", "Registering a Python environment is available on Linux.")
+        return emit_error("EXTERNAL_RUNTIME_UNSUPPORTED", "Registering a Python environment is available on Windows and Linux.")
     try:
         python_path = _candidate_python(payload.get("pythonPath"))
         init_script = _init_script(payload.get("initScript"))
@@ -512,7 +684,7 @@ def _install_external_runtime(payload: dict[str, Any]) -> int:
 
     try:
         if not external_runtime_allowed():
-            raise ExternalRuntimeError("EXTERNAL_RUNTIME_UNSUPPORTED", "Registering a Python environment is available on Linux.")
+            raise ExternalRuntimeError("EXTERNAL_RUNTIME_UNSUPPORTED", "Registering a Python environment is available on Windows and Linux.")
         stage("probe")
         python_path = _candidate_python(payload.get("pythonPath"))
         init_script = _init_script(payload.get("initScript"))
@@ -577,7 +749,7 @@ def _install_external_runtime(payload: dict[str, Any]) -> int:
         verify_accelerator_versions(frozen, bootstrap._probed_accelerator_versions(probed))
         bootstrap._verify_runtime_audio(python_path, site_packages, core_api=True, environment=environment)
         # Device names are reported more precisely once pymss-core is importable.
-        verified = _run_probe(python_path, environment, site_packages)
+        verified = _run_probe(python_path, environment, site_packages, verifying=True)
 
         stage("activate")
         final_generation = overlays / generation
@@ -629,6 +801,11 @@ def _install_external_runtime(payload: dict[str, Any]) -> int:
             "logPath": str(log_path),
         }, task_id=task_id)
         return 0
+    except subprocess.TimeoutExpired as error:
+        message = f"Runtime verification timed out after {error.timeout} seconds."
+        append_log("error", message)
+        return emit_error("EXTERNAL_RUNTIME_VERIFY_TIMEOUT", message, task_id=task_id, recoverable=True,
+                          extra={"logPath": str(log_path)})
     except ExternalRuntimeError as error:
         append_log("error", str(error))
         return emit_error(error.code, str(error), error.detail, task_id=task_id, recoverable=True, extra={"logPath": str(log_path)})

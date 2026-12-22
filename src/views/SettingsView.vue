@@ -364,14 +364,16 @@ const runtimeOperationBusy = computed(() => app.runtimeHardwareInventoryLoading 
   || externalRuntimeInstalling.value || externalRuntimeActivating.value || externalRuntimeRemoving.value)
 // An environment check holds the runtime queue as well; the dialog explains its own.
 const runtimeBusy = computed(() => runtimeOperationBusy.value || app.externalRuntimeProbing)
+const runtimeProbeTimedOut = computed(() => app.runtimeInfo?.liveProbeError?.code === 'PYTHON_PROBE_TIMEOUT')
 const runtimeCurrentError = computed(() => {
+  if (runtimeProbeTimedOut.value) return t('settings.runtimeProbeTimedOutHint')
   const error = runtimeLoadError(app.runtimeInfo, app.envInfo)
   return error.toLowerCase().includes('winerror 1455') ? t('settings.runtimePageFileError') : error
 })
 const runtimeCurrentBackend = computed<RuntimeBackend | null>(() => {
   const detected = String(app.runtimeInfo?.torchBackend || app.envInfo?.torchBackend || '')
-  if (detected.toLowerCase().startsWith('error:')) return null
   const recorded = String(app.runtimeInfo?.installedBackend || app.runtimeInfo?.installState?.backend || '')
+  if (detected.toLowerCase().startsWith('error:') && !runtimeProbeTimedOut.value) return null
   // A registered environment is not one of the managed backends, whichever torch build it has.
   if (recorded === 'external') return null
   if (isKnownRuntimeBackend(recorded)) return recorded
@@ -379,6 +381,7 @@ const runtimeCurrentBackend = computed<RuntimeBackend | null>(() => {
   return isKnownRuntimeBackend(detected) ? detected : null
 })
 const runtimeCurrentLabel = computed(() => {
+  if (runtimeProbeTimedOut.value) return t('settings.runtimeProbeTimedOut')
   if (runtimeCurrentError.value) return t('settings.runtimeLoadFailed')
   if (app.externalRuntimeActive) return t('settings.externalRuntime.name')
   return runtimeCurrentBackend.value ? runtimeBackendName(runtimeCurrentBackend.value) : t('settings.envNotChecked')
@@ -476,7 +479,7 @@ const runtimeBackendCards = computed(() => {
       const pymssVersion = env?.pymssVersion || env?.packageVersions?.pymss || ''
       const pymssCoreVersion = env?.pymssCoreVersion || env?.packageVersions?.['pymss-core'] || ''
       const manifestStatus = runtimeManifestStatus(env, app.runtimeInfo?.manifestVersion)
-      const manifestOutdated = manifestStatus === 'older' || manifestStatus === 'newer'
+      const manifestOutdated = !env?.probeTimedOut && (manifestStatus === 'older' || manifestStatus === 'newer')
       const manifestNewer = manifestStatus === 'newer'
       const workflowGraphUnavailable = env?.pymssGraphAvailable === false
       const health = String(env?.health || 'unknown')
@@ -547,6 +550,9 @@ function runtimeBackendLabel(value: RuntimeBackend | string | null | undefined) 
   return value ? runtimeBackendName(value) : t('settings.envNotChecked')
 }
 
+const externalRuntimeDescription = computed(() =>
+  t(app.runtimeIsWindows ? 'settings.externalRuntime.windowsRowDesc' : 'settings.externalRuntime.rowDesc'),
+)
 const externalRuntimeTarget = computed<ExternalRuntimeTarget | null>(() => {
   const env = app.externalRuntime
   return env?.pythonPath ? { pythonPath: env.pythonPath, initScript: env.initScript || '' } : null
@@ -2307,7 +2313,10 @@ onMounted(async () => {
                   <n-tag v-else-if="card.state === 'installed'" :bordered="false" size="small" type="info" round>
                     {{ t('settings.runtimeInstalled') }}
                   </n-tag>
-                  <n-tag v-if="card.health === 'degraded'" :bordered="false" size="small" type="warning" round>
+                  <n-tag v-if="card.env?.probeTimedOut" :bordered="false" size="small" type="warning" round>
+                    {{ t('settings.runtimeProbeTimedOut') }}
+                  </n-tag>
+                  <n-tag v-else-if="card.health === 'degraded'" :bordered="false" size="small" type="warning" round>
                     {{ t('settings.runtimeHealthDegraded') }}
                   </n-tag>
                   <n-tag v-else-if="card.health === 'broken'" :bordered="false" size="small" type="error" round>
@@ -2334,7 +2343,8 @@ onMounted(async () => {
                 <p v-if="card.description" class="runtime-env-card__desc">{{ card.description }}</p>
                 <p v-if="card.offCatalog" class="runtime-env-card__desc">{{ t('settings.runtimeBackendUnsupported') }}</p>
                 <p v-if="card.vendorMissing" class="runtime-env-card__desc">{{ t('settings.runtimeVendorNotDetected') }}</p>
-                <p v-if="card.health === 'broken'" class="runtime-env-card__desc">{{ t('settings.runtimeHealthBrokenHint') }}</p>
+                <p v-if="card.env?.probeTimedOut" class="runtime-env-card__desc">{{ t('settings.runtimeProbeTimedOutHint') }}</p>
+                <p v-else-if="card.health === 'broken'" class="runtime-env-card__desc">{{ t('settings.runtimeHealthBrokenHint') }}</p>
                 <p v-if="card.manifestOutdated && card.state === 'active'" class="runtime-env-card__desc">
                   {{ runtimeManifestHint(card) }}
                 </p>
@@ -2347,12 +2357,14 @@ onMounted(async () => {
                 <div v-if="card.env" class="runtime-env-card__meta">
                   <span v-if="card.backend === 'rocm'">{{ t('settings.runtimeProfile', { profile: card.env.profileId || t('common.unknown') }) }}</span>
                   <span v-if="card.backend === 'rocm' && card.env.installedTargets?.length">{{ t('settings.runtimeTargets', { targets: card.env.installedTargets.join(', ') }) }}</span>
-                  <span v-if="card.backend === 'rocm'">{{ t(card.health === 'broken' ? 'settings.runtimeDependenciesBroken' : 'settings.runtimeDependenciesInstalled') }}</span>
+                  <span v-if="card.backend === 'rocm' && !card.env.probeTimedOut">{{ t(card.health === 'broken' ? 'settings.runtimeDependenciesBroken' : 'settings.runtimeDependenciesInstalled') }}</span>
                   <span v-if="card.env.torchVersion">{{ t('settings.runtimeTorchVersion', { version: card.env.torchVersion }) }}</span>
                   <span>{{ runtimeCoreVersionLabel(card) }}</span>
-                  <span v-if="card.backend === 'rocm'" class="runtime-env-card__accel" :class="{ 'runtime-env-card__accel--ok': runtimeGpuStatus(runtimeGpuReportForEnvironment(app.runtimeGpuProbeReport, card.env), card.env?.activationValidation) === 'available' }">{{ t(`settings.runtimeGpuStatus_${runtimeGpuStatus(runtimeGpuReportForEnvironment(app.runtimeGpuProbeReport, card.env), card.env?.activationValidation)}`) }}</span>
-                  <span v-else-if="runtimeAcceleratorReady(card.env, card.backend)" class="runtime-env-card__accel runtime-env-card__accel--ok">{{ t('settings.runtimeAcceleratorAvailable') }}</span>
-                  <span v-else-if="card.backend !== 'cpu'" class="runtime-env-card__accel">{{ t('settings.runtimeAcceleratorUnavailable') }}</span>
+                  <template v-if="!card.env.probeTimedOut">
+                    <span v-if="card.backend === 'rocm'" class="runtime-env-card__accel" :class="{ 'runtime-env-card__accel--ok': runtimeGpuStatus(runtimeGpuReportForEnvironment(app.runtimeGpuProbeReport, card.env), card.env?.activationValidation) === 'available' }">{{ t(`settings.runtimeGpuStatus_${runtimeGpuStatus(runtimeGpuReportForEnvironment(app.runtimeGpuProbeReport, card.env), card.env?.activationValidation)}`) }}</span>
+                    <span v-else-if="runtimeAcceleratorReady(card.env, card.backend)" class="runtime-env-card__accel runtime-env-card__accel--ok">{{ t('settings.runtimeAcceleratorAvailable') }}</span>
+                    <span v-else-if="card.backend !== 'cpu'" class="runtime-env-card__accel">{{ t('settings.runtimeAcceleratorUnavailable') }}</span>
+                  </template>
                   <span v-if="card.diskLabel">{{ t('settings.runtimeDiskUsage', { size: card.diskLabel }) }}</span>
                 </div>
                 <div v-else-if="card.state === 'not_installed'" class="runtime-env-card__meta">
@@ -2504,7 +2516,10 @@ onMounted(async () => {
                   <n-tag v-else-if="app.externalRuntime" :bordered="false" size="small" type="info" round>
                     {{ t('settings.externalRuntime.registered') }}
                   </n-tag>
-                  <n-tag v-if="app.externalRuntime?.health === 'broken'" :bordered="false" size="small" type="error" round>
+                  <n-tag v-if="app.externalRuntime?.probeTimedOut" :bordered="false" size="small" type="warning" round>
+                    {{ t('settings.runtimeProbeTimedOut') }}
+                  </n-tag>
+                  <n-tag v-else-if="app.externalRuntime?.health === 'broken'" :bordered="false" size="small" type="error" round>
                     {{ t('settings.runtimeHealthBroken') }}
                   </n-tag>
                   <n-tag v-else-if="app.externalRuntime?.health === 'degraded'" :bordered="false" size="small" type="warning" round>
@@ -2519,7 +2534,8 @@ onMounted(async () => {
                     count: app.externalRuntime.environmentVariables?.length || 0,
                   }, app.externalRuntime.environmentVariables?.length || 0) }}
                 </p>
-                <p v-if="app.externalRuntime?.health === 'broken'" class="runtime-env-card__desc">{{ t('settings.externalRuntime.brokenHint') }}</p>
+                <p v-if="app.externalRuntime?.probeTimedOut" class="runtime-env-card__desc">{{ t('settings.runtimeProbeTimedOutHint') }}</p>
+                <p v-else-if="app.externalRuntime?.health === 'broken'" class="runtime-env-card__desc">{{ t('settings.externalRuntime.brokenHint') }}</p>
 
                 <div v-if="app.externalRuntime" class="runtime-env-card__meta">
                   <span v-if="app.externalRuntime.pythonVersion">{{ t('settings.externalRuntime.pythonVersion', { version: app.externalRuntime.pythonVersion }) }}</span>
@@ -2528,10 +2544,12 @@ onMounted(async () => {
                     pymssVersion: app.externalRuntime.pymssVersion || app.externalRuntime.packageVersions?.pymss || '',
                     pymssCoreVersion: app.externalRuntime.pymssCoreVersion || app.externalRuntime.packageVersions?.['pymss-core'] || '',
                   }) }}</span>
-                  <span v-for="accelerator in externalRuntimeAccelerators" :key="accelerator.backend" class="runtime-env-card__accel runtime-env-card__accel--ok">
-                    {{ acceleratorSummary(accelerator) }}
-                  </span>
-                  <span v-if="!externalRuntimeAccelerators.length" class="runtime-env-card__accel">{{ t('settings.externalRuntime.cpuOnly') }}</span>
+                  <template v-if="!app.externalRuntime.probeTimedOut">
+                    <span v-for="accelerator in externalRuntimeAccelerators" :key="accelerator.backend" class="runtime-env-card__accel runtime-env-card__accel--ok">
+                      {{ acceleratorSummary(accelerator) }}
+                    </span>
+                    <span v-if="!externalRuntimeAccelerators.length" class="runtime-env-card__accel">{{ t('settings.externalRuntime.cpuOnly') }}</span>
+                  </template>
                 </div>
 
                 <div v-if="app.externalRuntime" class="runtime-env-card__actions">
@@ -2621,7 +2639,7 @@ onMounted(async () => {
                 <h4 class="runtime-env-compact__title">{{ t('settings.externalRuntime.section') }}</h4>
                 <div class="runtime-env-row runtime-env-row--external" data-runtime-backend="external">
                   <strong class="runtime-env-card__backend">{{ t('settings.externalRuntime.name') }}</strong>
-                  <span class="runtime-env-row__desc" :title="t('settings.externalRuntime.rowDesc')">{{ t('settings.externalRuntime.rowDesc') }}</span>
+                  <span class="runtime-env-row__desc" :title="externalRuntimeDescription">{{ externalRuntimeDescription }}</span>
                   <n-button size="tiny" secondary type="primary" :disabled="runtimeBusy || !app.runtimeInfo" @click="openExternalRuntime()">
                     <template #icon><n-icon :component="AddOutline" /></template>
                     {{ t('settings.externalRuntime.add') }}

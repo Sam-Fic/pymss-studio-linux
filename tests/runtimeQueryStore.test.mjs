@@ -72,6 +72,34 @@ function appStore(invoke) {
 
 const pause = () => new Promise(resolve => setTimeout(resolve, 1))
 
+test('core operation errors stay with the active environment until its backend or interpreter changes', async () => {
+  let info = { installedBackend: 'cuda', installState: { pythonPath: 'D:/CUDA/python.exe' } }
+  const app = appStore(async () => info)
+  await app.checkRuntimeInfo()
+  for (const next of [
+    { installedBackend: 'cuda', installState: { pythonPath: 'D:/other/python.exe' } },
+    { installedBackend: 'external', installState: { pythonPath: 'D:/other/python.exe' } },
+  ]) {
+    app.runtimeCoreUpdateStatus = 'error'
+    app.runtimeCoreUpdateError = { code: 'RUNTIME_CORE_UPDATE_FAILED', message: 'failed' }
+    app.runtimeCoreUpdateMessage = 'failed'
+    app.runtimeCoreUpdateStage = 'verify'
+    info = { ...info, installState: { pythonPath: info.installState.pythonPath.toLowerCase() } }
+    await app.checkRuntimeInfo()
+    assert.equal(app.runtimeCoreUpdateStatus, 'error')
+    info = next
+    await app.checkRuntimeInfo()
+    assert.equal(app.runtimeCoreUpdateStatus, 'idle')
+    assert.equal(app.runtimeCoreUpdateError, null)
+    assert.equal(app.runtimeCoreUpdateMessage, '')
+    assert.equal(app.runtimeCoreUpdateStage, '')
+  }
+  app.runtimeCoreUpdateStatus = 'updating'
+  info = { installedBackend: 'cpu', installState: { pythonPath: 'D:/cpu/python.exe' } }
+  await app.checkRuntimeInfo()
+  assert.equal(app.runtimeCoreUpdateStatus, 'updating')
+})
+
 test('Settings Promise.all serializes runtime info and size probes in the actual store', async () => {
   let active = 0
   let maxActive = 0
@@ -310,6 +338,37 @@ test('the macOS MLX runtime still supports selecting CPU as an inference device'
   assert.deepEqual(settings.getRuntimeDeviceConfig(env), { device: 'cpu', deviceIds: [0] })
   settings.defaultDevice = 'mlx'
   assert.deepEqual(settings.getRuntimeDeviceConfig(env), { device: 'mlx', deviceIds: [0] })
+  settings.$dispose()
+})
+
+test('Windows discovery lists candidates without probing or activating them', async () => {
+  const calls = []
+  const candidates = [{ pythonPath: 'D:/Local Env/Scripts/python.exe', kind: 'venv', name: 'Local Env', version: '3.12', hasTorch: false }]
+  const app = appStore(async command => {
+    calls.push(command)
+    return { candidates }
+  })
+  app.runtimeInfo = { platform: 'win32', installedBackend: 'cpu' }
+  assert.deepEqual(await app.discoverExternalRuntimes(), candidates)
+  assert.equal(app.runtimeInfo.installedBackend, 'cpu')
+  app.runtimeInfo = { platform: 'linux' }
+  assert.deepEqual(await app.discoverExternalRuntimes(), [])
+  assert.deepEqual(calls, ['discover_external_runtimes'])
+  app.$dispose()
+})
+
+test('registered environments are available on Windows and Linux without debug overrides', () => {
+  const app = appStore(async command => { throw new Error(`unexpected ${command}`) })
+  const settings = useSettingsStore()
+  for (const platform of ['win32', 'windows', 'linux', 'darwin']) {
+    app.runtimeInfo = { platform }
+    assert.equal(app.externalRuntimeSupported, platform !== 'darwin', platform)
+    assert.equal(app.runtimeIsWindows, ['win32', 'windows'].includes(platform), platform)
+    assert.equal(settings.developerMode, false)
+  }
+  settings.developerMode = true
+  assert.equal(app.externalRuntimeSupported, true)
+  app.$dispose()
   settings.$dispose()
 })
 

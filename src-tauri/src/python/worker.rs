@@ -7,6 +7,7 @@ use crate::storage;
 use crate::studio_paths::{bundled_bin_candidates, embedded_python_from};
 #[path = "runtime_selection.rs"]
 mod runtime_selection;
+pub(crate) use runtime_selection::EXTERNAL_RUNTIME_SUPPORTED;
 use runtime_selection::*;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -331,6 +332,7 @@ fn requires_bootstrap_python(command: &str) -> bool {
             | "delete_runtime"
             | "update_runtime_core"
             | "remap_custom_model_paths"
+            | "discover_external_runtimes"
             | "probe_external_runtime"
             | "install_external_runtime"
             | "remove_external_runtime"
@@ -410,15 +412,18 @@ fn query_timeout(command: &str) -> Option<std::time::Duration> {
         }
         // ROCm overview checks include a bounded import probe and a separate
         // supervised GPU kernel check; allow both to return structured failures.
-        "runtime_info" => 180,
-        "runtime_env_sizes" => 180,
-        "runtime_install_plan" => 90,
+        "runtime_info" => 300,
+        // An incomplete environment can require a full Python probe before disk usage is measured.
+        "runtime_env_sizes" => 180 + 180,
+        // Legacy ROCm plans and recovery may also run the 180-second Python probe.
+        "runtime_install_plan" => 210,
         "audio_metadata" => 90,
         "runtime_hardware_inventory" => 90,
         "runtime_gpu_probe_report" => 15,
         // An initialization script and a vendor extension import are bounded separately.
         "probe_external_runtime" => 270,
-        "recover_runtime" => 120,
+        "discover_external_runtimes" => 15,
+        "recover_runtime" => 240,
         _ => return None,
     };
     Some(std::time::Duration::from_secs(seconds))
@@ -1666,7 +1671,7 @@ fn execute_worker_with_payload(
                 log_worker_event_with_scope(app, command, &mut envelope, Some(operation_id), None);
                 // Environment probes return through IPC or a correlated background event.
                 // An untagged broadcast would bypass the caller's request ordering.
-                if emit_events && (command != "env_info" || is_log) {
+                if emit_events && (!matches!(command, "env_info" | "discover_external_runtimes") || is_log) {
                     let _ = app.emit("pymss://worker-event", &envelope);
                 }
                 if envelope.event_type == "error" {
@@ -2340,6 +2345,14 @@ mod tests {
     }
 
     #[test]
+    fn runtime_queries_allow_python_probe_to_report_its_own_timeout() {
+        for (command, probe_seconds) in [("runtime_info", 180 + 60), ("runtime_install_plan", 180), ("recover_runtime", 180)] {
+            assert!(super::query_timeout(command).unwrap().as_secs() > probe_seconds, "{command}");
+        }
+        assert!(super::query_timeout("runtime_env_sizes").unwrap().as_secs() >= 180 + 180);
+    }
+
+    #[test]
     fn hardware_inventory_uses_bootstrap_without_an_installed_torch_runtime() {
         assert!(super::requires_bootstrap_python("runtime_hardware_inventory"));
         assert_eq!(super::select_worker_python("runtime_hardware_inventory", "bootstrap", None).unwrap(), "bootstrap");
@@ -2973,6 +2986,7 @@ mod tests {
 
     #[test]
     fn runtime_management_ignores_active_runtime_but_inference_requires_it() {
+        assert!(super::requires_bootstrap_python("discover_external_runtimes"));
         assert_eq!(
             super::select_worker_python(
                 "install_runtime",
@@ -3713,13 +3727,14 @@ trigger_worker_native_fault()
             super::active_external_registration(&root, &root.join("active-runtime.json"), &expected, true).unwrap();
         assert_eq!(registration.torch_backend.as_deref(), Some("xpu"));
         let without_developer_mode = super::active_python(&root, None, false).unwrap();
-        if cfg!(target_os = "linux") {
+        if cfg!(any(windows, target_os = "linux")) {
             assert_eq!(without_developer_mode, Some(expected));
         } else {
             assert_eq!(without_developer_mode, None);
         }
         // Another interpreter, or the registered one under a managed backend name, is not accepted.
         pointer(&other, "external");
+        assert_eq!(super::active_python(&root, None, false).unwrap(), None);
         assert_eq!(super::active_python(&root, None, true).unwrap(), None);
         pointer(&python, "cuda");
         assert_eq!(super::active_python(&root, None, true).unwrap(), None);
